@@ -1,0 +1,52 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: #0f1115;
+  --color-surface: #15181e;
+  --color-surface-elevated: #1c2028;
+  --color-border-hairline: #262b35;
+  --color-border-strong: #343b48;
+  --color-ink-primary: #eceff4;
+  --color-ink-secondary: #a1a9b8;
+  --color-ink-muted: #768092;
+  --color-accent: #2f9e8f;
+  --color-accent-hover: #38b2a2;
+  --color-accent-soft: rgba(47, 158, 143, 0.14);
+  --color-warning: #d98a2b;
+  --color-danger: #d95a5a;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #0f1115;
+    color: #eceff4;
+    font-family: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    letter-spacing: 0.006em;
+  }
+
+  button,
+  a,
+  input,
+  textarea,
+  select {
+    outline-color: #2f9e8f;
+  }
+
+  /* Subtle native Linux-style dark scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2a303c transparent;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

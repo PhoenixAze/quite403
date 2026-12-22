@@ -1,0 +1,947 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Check,
+  Clock,
+  Copy,
+  Download,
+  FileText,
+  Lock,
+  LogOut,
+  Menu,
+  Paperclip,
+  Send,
+  Shield,
+  Trash2,
+  UserMinus,
+  UserX,
+  X,
+} from 'lucide-react';
+import type {
+  ActiveSession,
+  ChatMessageView,
+  DecryptedMessagePayload,
+  EncryptedMessageRecord,
+  JoinRequestRecord,
+  RoomMember,
+} from '../types';
+import {
+  decideJoinRequest,
+  deleteEncryptedMessage,
+  destroyRoom,
+  downloadEncryptedFile,
+  fetchMembers,
+  fetchMessages,
+  fetchPendingRequests,
+  removeMember,
+  sendEncryptedMessage,
+  subscribeToRoom,
+  triggerPurge,
+  uploadEncryptedFile,
+} from '../lib/chatBackend';
+import { decryptBytes, decryptText, encryptBytes, encryptText } from '../lib/crypto';
+import {
+  formatClockTime,
+  formatRemainingTtl,
+  isExpired,
+  isExpiringSoon,
+} from '../lib/ttl';
+import {
+  formatBytes,
+  formatRoomId,
+  MAX_MESSAGE_LENGTH,
+  MAX_RELAY_FILE_BYTES,
+  MAX_SUPABASE_FILE_BYTES,
+  sanitizeFileName,
+} from '../lib/validation';
+
+interface ChatRoomViewProps {
+  session: ActiveSession;
+  onExit: (reason?: string) => void;
+  onOpenDocs: () => void;
+}
+
+export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps) {
+  const [messages, setMessages] = useState<ChatMessageView[]>([]);
+  const [members, setMembers] = useState<RoomMember[]>([]);
+  const [pendingRequests, setPendingRequests] = useState<JoinRequestRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
+  const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
+  const [confirmDestroy, setConfirmDestroy] = useState(false);
+  const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const previewUrlsRef = useRef<Record<string, string>>({});
+  previewUrlsRef.current = previewUrls;
+
+  const isAdmin = session.role === 'admin' && Boolean(session.adminToken);
+  const maxFileBytes = session.server.mode === 'relay' ? MAX_RELAY_FILE_BYTES : MAX_SUPABASE_FILE_BYTES;
+
+  const showNotice = useCallback((kind: 'info' | 'error', text: string) => {
+    setNotice({ kind, text });
+    window.setTimeout(() => {
+      setNotice((prev) => (prev?.text === text ? null : prev));
+    }, 4000);
+  }, []);
+
+  const decryptMessageRecord = useCallback(
+    async (record: EncryptedMessageRecord): Promise<ChatMessageView> => {
+      try {
+        const plainJson = await decryptText(session.key, record.ciphertext, record.iv);
+        const parsed = JSON.parse(plainJson) as DecryptedMessagePayload;
+        return {
+          id: record.id,
+          senderSessionId: record.senderSessionId,
+          senderNick: parsed.senderNick || 'Anonim',
+          messageType: record.messageType,
+          text: parsed.text ?? '',
+          fileId: record.fileId,
+          fileMeta: parsed.fileMeta,
+          createdAt: record.createdAt,
+          expiresAt: record.expiresAt,
+        };
+      } catch {
+        return {
+          id: record.id,
+          senderSessionId: record.senderSessionId,
+          senderNick: 'Bilinməyən',
+          messageType: record.messageType,
+          text: 'Bu mesaj şifrədən açıla bilmədi (açar uyğunsuzluğu).',
+          fileId: record.fileId,
+          createdAt: record.createdAt,
+          expiresAt: record.expiresAt,
+          decryptFailed: true,
+        };
+      }
+    },
+    [session.key]
+  );
+
+  // Revoke decrypted image object URLs on unmount to keep memory clean
+  useEffect(() => {
+    return () => {
+      for (const url of Object.values(previewUrlsRef.current)) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
+
+  // Tick every second to update live 24h TTL countdowns and drop expired items from UI
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      setMessages((prev) => {
+        const filtered = prev.filter((m) => !isExpired(m.expiresAt, current));
+        return filtered.length === prev.length ? prev : filtered;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Initial load + real-time subscription
+  useEffect(() => {
+    let active = true;
+
+    async function loadInitial() {
+      setLoading(true);
+      try {
+        const [rawMessages, initialMembers] = await Promise.all([
+          fetchMessages(session.server, session.roomId, session.memberToken),
+          fetchMembers(session.server, session.roomId, session.memberToken),
+        ]);
+        const decrypted = await Promise.all(
+          rawMessages.filter((m) => !isExpired(m.expiresAt)).map(decryptMessageRecord)
+        );
+        if (!active) return;
+        setMessages(decrypted);
+        setMembers(initialMembers);
+
+        if (isAdmin && session.adminToken) {
+          const reqs = await fetchPendingRequests(
+            session.server,
+            session.roomId,
+            session.adminToken
+          );
+          if (active) setPendingRequests(reqs);
+        }
+      } catch (err) {
+        if (active) {
+          showNotice('error', err instanceof Error ? err.message : 'Qrup məlumatları yüklənmədi.');
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    void loadInitial();
+
+    const unsubscribe = subscribeToRoom(
+      session.server,
+      session.roomId,
+      { token: session.adminToken ?? session.memberToken },
+      {
+        onMessageCreated: (record) => {
+          if (isExpired(record.expiresAt)) return;
+          void decryptMessageRecord(record).then((view) => {
+            if (!active) return;
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === view.id)) return prev;
+              return [...prev, view];
+            });
+          });
+        },
+        onMessageDeleted: (id) => {
+          if (!active) return;
+          setMessages((prev) => prev.filter((m) => m.id !== id));
+        },
+        onMessagesPurged: (ids) => {
+          if (!active) return;
+          const idSet = new Set(ids);
+          setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
+        },
+        onJoinRequestCreated: (req) => {
+          if (!active || !isAdmin || req.status !== 'pending') return;
+          setPendingRequests((prev) => {
+            if (prev.some((r) => r.id === req.id)) return prev;
+            return [...prev, req];
+          });
+          showNotice('info', `${req.nick} qrupa qoşulmaq üçün icazə gözləyir.`);
+        },
+        onJoinRequestUpdated: ({ id, status }) => {
+          if (!active || !isAdmin) return;
+          if (status !== 'pending') {
+            setPendingRequests((prev) => prev.filter((r) => r.id !== id));
+          }
+        },
+        onMemberJoined: (member) => {
+          if (!active) return;
+          setMembers((prev) => {
+            if (prev.some((m) => m.sessionId === member.sessionId)) return prev;
+            return [...prev, member];
+          });
+        },
+        onMemberRemoved: (sessionId) => {
+          if (!active) return;
+          if (sessionId === session.sessionId) {
+            onExit('Admin sizi qrupdan çıxardı. Şifrə açarı silindi.');
+            return;
+          }
+          setMembers((prev) => prev.filter((m) => m.sessionId !== sessionId));
+        },
+        onRoomDestroyed: () => {
+          if (!active) return;
+          onExit('Bu qrup admin tərəfindən tam silindi.');
+        },
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [session, isAdmin, decryptMessageRecord, onExit, showNotice]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length]);
+
+  const handleCopyRoomId = async () => {
+    try {
+      await navigator.clipboard.writeText(session.roomId);
+      setCopiedId(true);
+      setTimeout(() => setCopiedId(false), 1800);
+    } catch {
+      showNotice('error', 'Kopyalamağa brauzer icazə vermədi.');
+    }
+  };
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = draft.trim();
+    if (!text || sending) return;
+    if (text.length > MAX_MESSAGE_LENGTH) {
+      showNotice('error', `Mesaj maksimum ${MAX_MESSAGE_LENGTH} simvol ola bilər.`);
+      return;
+    }
+
+    setSending(true);
+    try {
+      const payload: DecryptedMessagePayload = {
+        text,
+        senderNick: session.nick,
+        senderSessionId: session.sessionId,
+        sentAt: new Date().toISOString(),
+      };
+      const { ciphertext, iv } = await encryptText(session.key, JSON.stringify(payload));
+      const record = await sendEncryptedMessage(session.server, session.roomId, session.memberToken, {
+        senderSessionId: session.sessionId,
+        messageType: 'text',
+        ciphertext,
+        iv,
+      });
+
+      setDraft('');
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === record.id)) return prev;
+        return [
+          ...prev,
+          {
+            id: record.id,
+            senderSessionId: record.senderSessionId,
+            senderNick: session.nick,
+            messageType: 'text',
+            text,
+            fileId: null,
+            createdAt: record.createdAt,
+            expiresAt: record.expiresAt,
+          },
+        ];
+      });
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Mesaj göndərilmədi.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (file.size <= 0) {
+      showNotice('error', 'Boş fayl göndərmək olmaz.');
+      return;
+    }
+    if (file.size > maxFileBytes) {
+      showNotice('error', `Fayl limiti aşır (maksimum ${formatBytes(maxFileBytes)}).`);
+      return;
+    }
+
+    const cleanName = sanitizeFileName(file.name);
+    const mimeType = file.type || 'application/octet-stream';
+
+    setUploadingFile(true);
+    try {
+      const rawBuf = await file.arrayBuffer();
+      const encBlob = await encryptBytes(session.key, rawBuf);
+      const metaObj = { name: cleanName, mimeType, size: file.size };
+      const encMeta = await encryptText(session.key, JSON.stringify(metaObj));
+
+      const uploaded = await uploadEncryptedFile(session.server, session.roomId, session.memberToken, {
+        encryptedBase64: encBlob.encryptedBase64,
+        iv: encBlob.iv,
+        metaCiphertext: encMeta.ciphertext,
+        metaIv: encMeta.iv,
+        sizeBytes: file.size,
+      });
+
+      const payload: DecryptedMessagePayload = {
+        text: cleanName,
+        senderNick: session.nick,
+        senderSessionId: session.sessionId,
+        sentAt: new Date().toISOString(),
+        fileMeta: metaObj,
+      };
+      const encMsg = await encryptText(session.key, JSON.stringify(payload));
+      const record = await sendEncryptedMessage(session.server, session.roomId, session.memberToken, {
+        senderSessionId: session.sessionId,
+        messageType: 'file',
+        ciphertext: encMsg.ciphertext,
+        iv: encMsg.iv,
+        fileId: uploaded.fileId,
+      });
+
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === record.id)) return prev;
+        return [
+          ...prev,
+          {
+            id: record.id,
+            senderSessionId: record.senderSessionId,
+            senderNick: session.nick,
+            messageType: 'file',
+            text: cleanName,
+            fileId: uploaded.fileId,
+            fileMeta: metaObj,
+            createdAt: record.createdAt,
+            expiresAt: record.expiresAt,
+          },
+        ];
+      });
+      showNotice('info', 'Fayl cihazda şifrələnib göndərildi (24 saatdan sonra silinəcək).');
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Fayl yüklənmədi.');
+    } finally {
+      setUploadingFile(false);
+    }
+  };
+
+  const handleDownloadFile = async (msg: ChatMessageView) => {
+    if (!msg.fileId) return;
+    setDownloadingFileId(msg.id);
+    try {
+      const encFile = await downloadEncryptedFile(
+        session.server,
+        session.roomId,
+        msg.fileId,
+        session.memberToken
+      );
+      const plainBytes = await decryptBytes(session.key, encFile.encryptedData, encFile.iv);
+      const metaJson = await decryptText(session.key, encFile.metaCiphertext, encFile.metaIv);
+      const meta = JSON.parse(metaJson) as { name: string; mimeType: string };
+      const safeName = sanitizeFileName(meta.name || msg.fileMeta?.name || 'fayl');
+      const mimeType = meta.mimeType || msg.fileMeta?.mimeType || 'application/octet-stream';
+
+      const blob = new Blob([plainBytes], { type: mimeType });
+      const blobUrl = URL.createObjectURL(blob);
+
+      if (mimeType.startsWith('image/')) {
+        setPreviewUrls((prev) => {
+          if (prev[msg.id]) URL.revokeObjectURL(prev[msg.id]);
+          return { ...prev, [msg.id]: blobUrl };
+        });
+      }
+
+      const anchor = document.createElement('a');
+      anchor.href = blobUrl;
+      anchor.download = safeName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+
+      if (!mimeType.startsWith('image/')) {
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+      }
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Fayl şifrədən açıla bilmədi.');
+    } finally {
+      setDownloadingFileId(null);
+    }
+  };
+
+  const handleDecision = async (req: JoinRequestRecord, decision: 'approved' | 'rejected') => {
+    if (!session.adminToken) return;
+    try {
+      await decideJoinRequest(session.server, session.roomId, req.id, decision, session.adminToken);
+      setPendingRequests((prev) => prev.filter((r) => r.id !== req.id));
+      showNotice(
+        'info',
+        decision === 'approved'
+          ? `${req.nick} qrupa qəbul edildi.`
+          : `${req.nick} sorğusu rədd edildi.`
+      );
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Qərar icra olunmadı.');
+    }
+  };
+
+  const handleKick = async (member: RoomMember) => {
+    if (!session.adminToken) return;
+    try {
+      await removeMember(session.server, session.roomId, member.sessionId, session.adminToken);
+      setMembers((prev) => prev.filter((m) => m.sessionId !== member.sessionId));
+      showNotice('info', `${member.nick} qrupdan çıxarıldı.`);
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Üzv çıxarılmadı.');
+    }
+  };
+
+  const handleDeleteMessage = async (msgId: string) => {
+    try {
+      await deleteEncryptedMessage(
+        session.server,
+        session.roomId,
+        msgId,
+        session.adminToken ?? session.memberToken
+      );
+      setMessages((prev) => prev.filter((m) => m.id !== msgId));
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Mesaj silinmədi.');
+    }
+  };
+
+  const handleManualPurge = async () => {
+    try {
+      const result = await triggerPurge(
+        session.server,
+        session.roomId,
+        session.adminToken ?? session.memberToken
+      );
+      const total = result.deletedMessages + result.deletedFiles;
+      showNotice(
+        'info',
+        total > 0
+          ? `Vaxtı bitmiş ${result.deletedMessages} mesaj və ${result.deletedFiles} fayl silindi.`
+          : 'Vaxtı bitmiş mesaj və ya fayl tapılmadı.'
+      );
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Təmizləmə xətası.');
+    }
+  };
+
+  const handleDestroyRoom = async () => {
+    if (!session.adminToken) return;
+    try {
+      await destroyRoom(session.server, session.roomId, session.adminToken);
+      onExit('Qrup və bütün şifrəli məlumatlar tam silindi.');
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Qrup silinmədi.');
+    }
+  };
+
+  const visibleMessages = useMemo(
+    () => messages.filter((m) => !isExpired(m.expiresAt, nowMs)),
+    [messages, nowMs]
+  );
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full bg-[#15181e] text-[#eceff4]">
+      {/* Room header */}
+      <div className="px-5 py-4 border-b border-[#262b35] space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-sm font-semibold text-[#eceff4] truncate">{session.roomTitle}</span>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Yan paneli bağla"
+            className="lg:hidden p-1.5 rounded-md text-[#a1a9b8] hover:text-[#eceff4]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-[#0f1115] border border-[#262b35] px-3 py-2">
+          <div className="min-w-0">
+            <p className="text-[11px] text-[#768092]">Qrup ID</p>
+            <p className="text-sm font-mono tabular-nums text-[#eceff4] tracking-wider">
+              {formatRoomId(session.roomId)}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyRoomId}
+            aria-label="10 rəqəmli qrup ID-ni kopyala"
+            className="p-2 rounded-md text-[#a1a9b8] hover:text-[#eceff4] hover:bg-[#1c2028] transition-colors shrink-0"
+          >
+            {copiedId ? <Check className="w-4 h-4 text-[#2f9e8f]" /> : <Copy className="w-4 h-4" />}
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between text-xs text-[#a1a9b8] pt-0.5">
+          <span>E2E izi</span>
+          <span className="font-mono tabular-nums text-[#d4dae4]">{session.fingerprint}</span>
+        </div>
+      </div>
+
+      {/* Scrollable admin requests & members */}
+      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-6">
+        {/* Pending Join Requests (Admin only) */}
+        {isAdmin && (
+          <section className="space-y-2.5" aria-label="Gözləyən giriş sorğuları">
+            <div className="flex items-center justify-between px-1">
+              <h2 className="text-xs font-semibold text-[#eceff4]">Gözləyən sorğular</h2>
+              <span className="text-xs font-mono tabular-nums text-[#d98a2b]">
+                {pendingRequests.length}
+              </span>
+            </div>
+
+            {pendingRequests.length === 0 ? (
+              <p className="px-1 text-xs text-[#768092]">Hazırda icazə gözləyən yoxdur.</p>
+            ) : (
+              <div className="space-y-2">
+                {pendingRequests.map((req) => (
+                  <div
+                    key={req.id}
+                    className="rounded-lg border border-[#d98a2b]/35 bg-[#0f1115] p-3 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-[#eceff4] truncate">{req.nick}</span>
+                      <span className="text-[11px] font-mono tabular-nums text-[#768092]">
+                        {formatClockTime(req.createdAt)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleDecision(req, 'approved')}
+                        aria-label={`${req.nick} üçün icazə ver`}
+                        className="h-8 inline-flex items-center justify-center gap-1 rounded-md bg-[#2f9e8f] hover:bg-[#38b2a2] text-[#0b1412] text-xs font-semibold transition-colors whitespace-nowrap"
+                      >
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        İcazə ver
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDecision(req, 'rejected')}
+                        aria-label={`${req.nick} sorğusunu rədd et`}
+                        className="h-8 inline-flex items-center justify-center gap-1 rounded-md bg-[#1c2028] border border-[#262b35] hover:border-[#d95a5a] hover:text-[#f2b3b3] text-xs text-[#a1a9b8] transition-colors whitespace-nowrap"
+                      >
+                        <UserX className="w-3.5 h-3.5" aria-hidden="true" />
+                        Rədd et
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Active members */}
+        <section className="space-y-2.5" aria-label="Qrup üzvləri">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="text-xs font-semibold text-[#eceff4]">Üzvlər</h2>
+            <span className="text-xs font-mono tabular-nums text-[#a1a9b8]">{members.length}</span>
+          </div>
+          <ul className="space-y-1">
+            {members.map((member) => {
+              const isSelf = member.sessionId === session.sessionId;
+              return (
+                <li
+                  key={member.sessionId}
+                  className="flex items-center justify-between gap-2 px-2 py-2 rounded-lg hover:bg-[#1c2028] transition-colors"
+                >
+                  <div className="min-w-0 flex items-center gap-2">
+                    {member.role === 'admin' ? (
+                      <Shield className="w-3.5 h-3.5 text-[#2f9e8f] shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Lock className="w-3 h-3 text-[#768092] shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="text-sm text-[#eceff4] truncate">{member.nick}</span>
+                    {isSelf && <span className="text-[11px] text-[#768092] shrink-0">(siz)</span>}
+                  </div>
+                  {isAdmin && member.role !== 'admin' && (
+                    <button
+                      type="button"
+                      onClick={() => handleKick(member)}
+                      aria-label={`${member.nick} üzvünü qrupdan çıxar`}
+                      className="p-1.5 rounded-md text-[#768092] hover:text-[#d95a5a] transition-colors shrink-0"
+                    >
+                      <UserMinus className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      </div>
+
+      {/* Bottom utility actions */}
+      <div className="p-4 border-t border-[#262b35] space-y-2">
+        <button
+          type="button"
+          onClick={onOpenDocs}
+          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-lg text-xs text-[#a1a9b8] hover:text-[#eceff4] hover:bg-[#1c2028] transition-colors"
+        >
+          <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+          README və Supabase SQL
+        </button>
+
+        {isAdmin && !confirmDestroy && (
+          <button
+            type="button"
+            onClick={() => setConfirmDestroy(true)}
+            className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-lg text-xs text-[#d95a5a] hover:bg-[#d95a5a]/10 transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+            Qrupu tam sil
+          </button>
+        )}
+
+        {isAdmin && confirmDestroy && (
+          <div className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 p-2.5 space-y-2">
+            <p className="text-[11px] text-[#f2b3b3]">Bütün mesaj və fayllar həmişəlik silinəcək.</p>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={handleDestroyRoom}
+                className="h-8 rounded-md bg-[#d95a5a] hover:bg-[#e56868] text-white text-xs font-medium"
+              >
+                Təsdiqlə
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDestroy(false)}
+                className="h-8 rounded-md bg-[#1c2028] text-[#eceff4] text-xs"
+              >
+                İmtina
+              </button>
+            </div>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => onExit()}
+          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-lg border border-[#262b35] bg-[#1c2028] hover:border-[#343b48] text-xs font-medium text-[#eceff4] transition-colors"
+        >
+          <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+          Çıx və açarı sil
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="h-screen bg-[#0f1115] text-[#eceff4] flex overflow-hidden">
+      {/* Desktop sidebar */}
+      <aside className="hidden lg:block w-[292px] border-r border-[#262b35] shrink-0 h-full">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile sidebar drawer */}
+      {sidebarOpen && (
+        <div className="fixed inset-0 z-40 lg:hidden flex">
+          <div className="w-[280px] max-w-[85vw] h-full border-r border-[#262b35] shrink-0">
+            {sidebarContent}
+          </div>
+          <div className="flex-1 bg-black/60" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
+        </div>
+      )}
+
+      {/* Main chat column */}
+      <div className="flex-1 flex flex-col min-w-0 h-full">
+        {/* Top bar */}
+        <header className="h-16 px-4 sm:px-6 border-b border-[#262b35] bg-[#15181e]/95 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Yan paneli aç"
+              className="lg:hidden p-2 -ml-1 rounded-lg text-[#a1a9b8] hover:text-[#eceff4] hover:bg-[#1c2028]"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-base font-semibold text-[#eceff4] truncate">
+                {session.roomTitle}
+              </h1>
+              <p className="text-xs text-[#a1a9b8] truncate">
+                <span>{members.length} üzv</span>
+                <span aria-hidden="true"> · </span>
+                <span>E2E AES-256-GCM</span>
+                <span aria-hidden="true"> · </span>
+                <span>24s avtomatik silinmə</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {isAdmin && pendingRequests.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                className="lg:hidden h-9 px-3 rounded-lg bg-[#d98a2b]/20 text-[#f3b96e] text-xs font-medium whitespace-nowrap tabular-nums"
+              >
+                {pendingRequests.length} sorğu
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleManualPurge}
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#262b35] bg-[#1c2028] hover:border-[#343b48] text-xs text-[#a1a9b8] hover:text-[#eceff4] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Vaxtı bitənləri sil</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Inline notice banner */}
+        {notice && (
+          <div
+            role={notice.kind === 'error' ? 'alert' : 'status'}
+            className={`px-4 sm:px-6 py-2 text-xs border-b border-[#262b35] flex items-center justify-between gap-4 shrink-0 ${
+              notice.kind === 'error'
+                ? 'bg-[#d95a5a]/10 text-[#f2b3b3]'
+                : 'bg-[#2f9e8f]/10 text-[#a5e0d7]'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Bildirişi bağla"
+              className="p-0.5 hover:opacity-80"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Message stream */}
+        <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-3" aria-label="Şifrəli mesaj axını">
+          {loading ? (
+            <div className="space-y-4 max-w-2xl">
+              <div className="h-12 w-2/3 rounded-lg bg-[#15181e] border border-[#262b35]" />
+              <div className="h-12 w-1/2 rounded-lg bg-[#15181e] border border-[#262b35]" />
+            </div>
+          ) : visibleMessages.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center gap-3 py-16">
+              <Lock className="w-7 h-7 text-[#768092]" aria-hidden="true" />
+              <div className="space-y-1 max-w-sm">
+                <p className="text-sm font-medium text-[#eceff4]">Hələ şifrəli mesaj yoxdur</p>
+                <p className="text-xs leading-relaxed text-[#a1a9b8]">
+                  Qrup ID-ni (<span className="font-mono text-[#eceff4] tabular-nums">{formatRoomId(session.roomId)}</span>) və şifrəni paylaşın. Göndərilən hər mesaj və fayl 24 saatdan sonra bazadan tamamilə silinəcək.
+                </p>
+              </div>
+            </div>
+          ) : (
+            visibleMessages.map((msg) => {
+              const isOwn = msg.senderSessionId === session.sessionId;
+              const expiring = isExpiringSoon(msg.expiresAt, nowMs);
+              const canDelete = isOwn || isAdmin;
+              const previewUrl = previewUrls[msg.id];
+
+              return (
+                <article
+                  key={msg.id}
+                  data-testid="chat-message"
+                  className={`group max-w-[820px] rounded-xl border px-4 py-3 space-y-1.5 ${
+                    isOwn
+                      ? 'bg-[#172122] border-[#2f9e8f]/35 ml-auto'
+                      : 'bg-[#15181e] border-[#262b35] mr-auto'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-4 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className={`font-semibold truncate ${isOwn ? 'text-[#5fd0be]' : 'text-[#eceff4]'}`}>
+                        {msg.senderNick}
+                      </span>
+                      <span aria-hidden="true" className="text-[#768092]">·</span>
+                      <time className="font-mono tabular-nums text-[#768092]">
+                        {formatClockTime(msg.createdAt)}
+                      </time>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`font-mono tabular-nums text-[11px] ${
+                          expiring ? 'text-[#d98a2b]' : 'text-[#768092]'
+                        }`}
+                        title="24 saatlıq silinməyə qalan vaxt"
+                      >
+                        {formatRemainingTtl(msg.expiresAt, nowMs)}
+                      </span>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteMessage(msg.id)}
+                          aria-label="Mesajı indi sil"
+                          className="p-1 rounded text-[#768092] opacity-55 hover:opacity-100 hover:text-[#d95a5a] transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {msg.messageType === 'text' ? (
+                    <p
+                      className={`text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                        msg.decryptFailed ? 'text-[#d98a2b] italic' : 'text-[#eceff4]'
+                      }`}
+                    >
+                      {msg.text}
+                    </p>
+                  ) : (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="flex items-center justify-between gap-4 rounded-lg bg-[#0f1115] border border-[#262b35] px-3 py-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <FileText className="w-4 h-4 text-[#2f9e8f] shrink-0" aria-hidden="true" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-[#eceff4] truncate">
+                              {msg.fileMeta?.name ?? msg.text}
+                            </p>
+                            <p className="text-[11px] text-[#768092] font-mono tabular-nums">
+                              Şifrəli fayl
+                              {msg.fileMeta ? ` · ${formatBytes(msg.fileMeta.size)}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={downloadingFileId === msg.id}
+                          onClick={() => handleDownloadFile(msg)}
+                          className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md bg-[#1c2028] border border-[#262b35] hover:border-[#2f9e8f] text-xs text-[#eceff4] transition-colors shrink-0 whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          {downloadingFileId === msg.id ? 'Açılır...' : 'Endir'}
+                        </button>
+                      </div>
+                      {previewUrl && (
+                        <img
+                          src={previewUrl}
+                          alt={msg.fileMeta?.name ?? 'Şifrədən açılmış şəkil'}
+                          className="max-h-64 rounded-lg border border-[#262b35] object-contain"
+                        />
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })
+          )}
+          <div ref={bottomRef} />
+        </main>
+
+        {/* Composer */}
+        <footer className="border-t border-[#262b35] bg-[#15181e] px-4 sm:px-6 py-3 shrink-0">
+          <form onSubmit={handleSend} className="flex items-center gap-2.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              onChange={handleFileChange}
+              className="hidden"
+              aria-label="Şifrəli fayl seç"
+            />
+            <button
+              type="button"
+              disabled={uploadingFile}
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Fayl əlavə et (şifrəli göndəriləcək)"
+              title={`Fayl əlavə et (maks ${formatBytes(maxFileBytes)})`}
+              className="h-11 w-11 inline-flex items-center justify-center rounded-lg border border-[#262b35] bg-[#0f1115] text-[#a1a9b8] hover:text-[#eceff4] hover:border-[#343b48] disabled:opacity-50 transition-colors shrink-0"
+            >
+              <Paperclip className="w-4 h-4" />
+            </button>
+
+            <input
+              type="text"
+              value={draft}
+              maxLength={MAX_MESSAGE_LENGTH}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder={
+                uploadingFile
+                  ? 'Fayl şifrələnib yüklənir...'
+                  : 'Şifrəli mesaj yaz...'
+              }
+              aria-label="Şifrəli mesaj mətni"
+              className="flex-1 h-11 px-4 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors min-w-0"
+            />
+
+            <button
+              type="submit"
+              disabled={sending || !draft.trim()}
+              aria-label="Mesajı göndər"
+              className="h-11 px-4 inline-flex items-center justify-center gap-2 rounded-lg bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-45 text-[#0b1412] font-semibold text-sm transition-colors shrink-0 whitespace-nowrap"
+            >
+              <Send className="w-4 h-4" aria-hidden="true" />
+              <span className="hidden sm:inline">Göndər</span>
+            </button>
+          </form>
+        </footer>
+      </div>
+    </div>
+  );
+}
