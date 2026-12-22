@@ -17,7 +17,20 @@ exec python3 "$LAUNCHER" "\$@"
 EOF
 chmod +x "$HOME/.local/bin/quite"
 
-# 2. Proqramlar menyusu (Applications Menu)
+# 2. İkonu yerləşdir
+ICON_SRC="$APP_DIR/linux/quite.svg"
+ICON_NAME="network-wireless-encrypted"
+if [ -f "$ICON_SRC" ]; then
+  ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
+  mkdir -p "$ICON_DIR"
+  cp "$ICON_SRC" "$ICON_DIR/quite.svg"
+  ICON_NAME="quite"
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+fi
+
+# 3. Proqramlar menyusu (Applications Menu)
 APPS_DIR="$HOME/.local/share/applications"
 mkdir -p "$APPS_DIR"
 DESKTOP_FILE="$APPS_DIR/quite.desktop"
@@ -27,7 +40,7 @@ Name=Quite
 GenericName=Encrypted Group Messenger
 Comment=Anonim, ucdan-uca şifrələnmiş (E2E) qrup mesajlaşması
 Exec=python3 "${LAUNCHER}"
-Icon=network-wireless-encrypted
+Icon=${ICON_NAME}
 Terminal=false
 Type=Application
 Categories=Network;InstantMessaging;Chat;

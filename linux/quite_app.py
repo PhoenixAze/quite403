@@ -6,36 +6,70 @@ dist/ fayllarını yaddaşdan birbaşa custom `quite://app/` URI sxemi ilə yük
 və Supabase serverinə birbaşa cihazdan HTTPS/WebSocket ilə bağlanır.
 """
 
+from __future__ import annotations
+
 import mimetypes
+import os
 from pathlib import Path
 import sys
 from urllib.parse import unquote, urlsplit
 import webbrowser
 
+# Fedora / Wayland / VM (VirtualBox, VMware, Mesa) mühitlərində WebKit2GTK 4.1
+# DMABuf renderer ağ/qara ekran və ya çöküş yarada bilir.
+os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SCRIPT_DIR.parent
+DIST_DIR = (ROOT_DIR / "dist").resolve()
+ICON_PATH = SCRIPT_DIR / "quite.svg"
+
 try:
     import gi
 
     gi.require_version("Gtk", "3.0")
-    try:
-        gi.require_version("WebKit2", "4.1")
-    except ValueError:
-        gi.require_version("WebKit2", "4.0")
+    WEBKIT_VERSION = None
+    for candidate_ver in ("4.1", "4.0"):
+        try:
+            gi.require_version("WebKit2", candidate_ver)
+            WEBKIT_VERSION = candidate_ver
+            break
+        except ValueError:
+            continue
+    if WEBKIT_VERSION is None:
+        raise ImportError("WebKit2 4.1 və ya 4.0 tapılmadı")
     from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
-except ImportError:
-    print("XƏTA: GTK3 / WebKit2 Python paketləri tapılmadı.")
-    print("Kali / Debian / Ubuntu üçün quraşdırın:")
-    print("  sudo apt update && sudo apt install -y python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1")
+except ImportError as exc:
+    sys.stderr.write(f"XƏTA: GTK3 / WebKit2 Python paketləri tapılmadı ({exc}).\n")
+    sys.stderr.write("Kali / Debian / Ubuntu: sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1\n")
+    sys.stderr.write("Fedora:                 sudo dnf install python3-gobject gtk3 webkit2gtk4.1\n")
     sys.exit(1)
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-DIST_DIR = (ROOT_DIR / "dist").resolve()
+EXACT_MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+}
 
-mimetypes.add_type("application/javascript", ".js")
-mimetypes.add_type("text/css", ".css")
-mimetypes.add_type("image/svg+xml", ".svg")
-mimetypes.add_type("image/jpeg", ".jpg")
-mimetypes.add_type("image/png", ".png")
-mimetypes.add_type("font/woff2", ".woff2")
+
+def _guess_content_type(file_path: Path) -> str:
+    ext = file_path.suffix.lower()
+    if ext in EXACT_MIME_TYPES:
+        return EXACT_MIME_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(str(file_path))
+    return guessed or "application/octet-stream"
 
 
 def _resolve_dist_file(raw_path: str) -> Path | None:
@@ -57,38 +91,84 @@ def _on_uri_request(request: "WebKit2.URISchemeRequest") -> None:
     parsed = urlsplit(uri)
     file_path = _resolve_dist_file(parsed.path)
     if file_path is None:
-        request.finish_error(GLib.Error.new_literal(Gio.io_error_quark(), "Fayl tapılmadı", Gio.IOErrorEnum.NOT_FOUND))
+        request.finish_error(
+            GLib.Error.new_literal(
+                Gio.io_error_quark(),
+                "Fayl tapılmadı",
+                Gio.IOErrorEnum.NOT_FOUND,
+            )
+        )
         return
 
     data = file_path.read_bytes()
-    content_type, _ = mimetypes.guess_type(str(file_path))
-    if not content_type:
-        content_type = "application/octet-stream"
+    content_type = _guess_content_type(file_path)
     stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
     request.finish(stream, len(data), content_type)
 
 
-def _on_decide_policy(webview, decision, decision_type) -> bool:
-    if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+def _extract_decision_uri(decision) -> str | None:
+    try:
         nav = decision.get_navigation_action()
-        uri = nav.get_request().get_uri()
+        if nav is not None:
+            return nav.get_request().get_uri()
+    except Exception:
+        pass
+    try:
+        req = decision.get_request()
+        if req is not None:
+            return req.get_uri()
+    except Exception:
+        pass
+    return None
+
+
+def _on_decide_policy(_webview, decision, decision_type) -> bool:
+    if decision_type in (
+        WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
+        WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION,
+    ):
+        uri = _extract_decision_uri(decision) or ""
         if uri.startswith("http://") or uri.startswith("https://"):
             webbrowser.open(uri)
             decision.ignore()
             return True
-    elif decision_type == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
-        uri = decision.get_request().get_uri()
-        if uri.startswith("http://") or uri.startswith("https://"):
-            webbrowser.open(uri)
-        decision.ignore()
-        return True
+        if decision_type == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
+            decision.ignore()
+            return True
     return False
 
 
+def _on_load_failed(_webview, _event, failing_uri: str, error) -> bool:
+    sys.stderr.write(f"XƏTA: Səhifə yüklənmədi ({failing_uri}): {error}\n")
+    return False
+
+
+def _show_error_dialog(message: str) -> None:
+    dialog = Gtk.MessageDialog(
+        parent=None,
+        flags=0,
+        message_type=Gtk.MessageType.ERROR,
+        buttons=Gtk.ButtonsType.OK,
+        text="Quite açıla bilmədi",
+    )
+    dialog.format_secondary_text(message)
+    dialog.run()
+    dialog.destroy()
+
+
 def main() -> None:
+    if "--check" in sys.argv:
+        ok = (DIST_DIR / "index.html").is_file()
+        print(f"WebKit2: {WEBKIT_VERSION}, dist: {DIST_DIR}, ok: {ok}")
+        sys.exit(0 if ok else 1)
+
     if not (DIST_DIR / "index.html").is_file():
-        print("XƏTA: 'dist' qovluğu tapılmadı.")
-        print("Əvvəlcə 'bash install.sh' icra edin və ya GitHub Releases-dən hazır Quite paketini yükləyin.")
+        msg = (
+            f"'{DIST_DIR}' qovluğunda index.html tapılmadı.\n"
+            "Quite paketini yenidən quraşdırın (.deb və ya .rpm)."
+        )
+        sys.stderr.write(f"XƏTA: {msg}\n")
+        _show_error_dialog(msg)
         sys.exit(1)
 
     GLib.set_prgname("quite")
@@ -115,13 +195,20 @@ def main() -> None:
     bg.parse("#0f1115")
     webview.set_background_color(bg)
     webview.connect("decide-policy", _on_decide_policy)
+    webview.connect("load-failed", _on_load_failed)
 
     window = Gtk.Window(title="Quite")
     window.set_default_size(1280, 820)
     window.set_position(Gtk.WindowPosition.CENTER)
-    window.set_wmclass("quite", "Quite")
     try:
-        window.set_icon_name("network-wireless-encrypted")
+        window.set_wmclass("quite", "Quite")
+    except Exception:
+        pass
+    try:
+        if ICON_PATH.is_file():
+            window.set_icon_from_file(str(ICON_PATH))
+        else:
+            window.set_icon_name("quite")
     except Exception:
         pass
 

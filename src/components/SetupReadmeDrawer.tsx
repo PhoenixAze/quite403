@@ -6,19 +6,26 @@ interface SetupReadmeDrawerProps {
   onClose: () => void;
 }
 
-const LINUX_QUICK_COMMANDS = `git clone https://github.com/PhoenixAze/quite403.git
-cd quite403
-bash install.sh`;
+const LINUX_QUICK_COMMANDS = `# Kali / Ubuntu / Debian (.deb):
+sudo apt install ~/Downloads/quite_*.deb
 
-const LAUNCH_COMMANDS = `# Terminaldan masaüstü pəncərəsi kimi aç:
+# Fedora (.rpm):
+sudo dnf install ~/Downloads/quite-*.rpm`;
+
+const UNINSTALL_COMMANDS = `# Kali / Ubuntu / Debian:
+sudo apt remove quite
+
+# Fedora:
+sudo dnf remove quite`;
+
+const LAUNCH_COMMANDS = `# Terminaldan açmaq:
 quite
 
-# və ya Tətbiqlər menyusu / Desktop-dakı "Quite" ikonuna klikləyin.`;
+# və ya Tətbiqlər menyusundan "Quite" seçin.`;
 
-const SUPABASE_STEPS = `1. https://supabase.com ünvanında yeni pulsuz layihə yaradın.
-2. SQL Editor bölməsini açın və layihədəki supabase/schema.sql faylının bütün məzmununu icra edin.
-3. Settings -> API bölməsindən "Project URL" və "anon public key" dəyərlərini .env faylına (və ya install.sh zamanı) yazın.
-4. Qrupa qoşulan dostlarınız artıq URL və açar yazmır — sadəcə 10 rəqəmli qrup ID, nick və şifrə kifayətdir.`;
+const SUPABASE_STEPS = `1. https://supabase.com ünvanında layihə yaradın və SQL Editor-da supabase/schema.sql faylını icra edin.
+2. GitHub Settings -> Secrets and variables -> Actions -> Secrets bölməsinə VITE_SUPABASE_URL və VITE_SUPABASE_ANON_KEY (public anon açar) əlavə edin.
+3. Yeni tag (məs. v1.0.1) göndərin — GitHub Actions avtomatik .deb və .rpm fayllarını Releases-ə yükləyəcək.`;
 
 const SQL_SNIPPET = `-- supabase/schema.sql tam faylı layihənin kökündə yerləşir.
 -- Hər 15 dəqiqədən bir vaxtı bitmiş mesaj və faylları silir:
@@ -98,16 +105,18 @@ export function SetupReadmeDrawer({ open, onClose }: SetupReadmeDrawerProps) {
             </p>
           </section>
 
-          <CopyBlock label="01. Linux / Kali quraşdırma" code={LINUX_QUICK_COMMANDS} />
+          <CopyBlock label="01. Linux quraşdırma (.deb / .rpm)" code={LINUX_QUICK_COMMANDS} />
 
           <CopyBlock label="02. Proqramı açmaq (localhost yoxdur)" code={LAUNCH_COMMANDS} />
 
+          <CopyBlock label="03. Silmək (Uninstall)" code={UNINSTALL_COMMANDS} />
+
           <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-[#eceff4]">03. Supabase layihəsi</h3>
+            <h3 className="text-sm font-semibold text-[#eceff4]">04. Supabase layihəsi (sahibi üçün)</h3>
             <p className="text-xs leading-relaxed text-[#a1a9b8] whitespace-pre-line">{SUPABASE_STEPS}</p>
           </section>
 
-          <CopyBlock label="04. 24 saatlıq avtomatik silinmə" code={SQL_SNIPPET} />
+          <CopyBlock label="05. 24 saatlıq avtomatik silinmə" code={SQL_SNIPPET} />
         </div>
       </aside>
     </div>

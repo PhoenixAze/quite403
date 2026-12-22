@@ -1,55 +1,60 @@
 # Quite
 
-Linux üçün anonim, ucdan-uca şifrələnmiş (E2E) qrup mesajlaşma proqramı. DM yoxdur, mesaj və fayllar 24 saatdan sonra bazadan tamamilə silinir. İstifadəçilər qoşulmaq üçün sadəcə **10 rəqəmli qrup ID**, **nick** və **qrup şifrəsi** daxil edirlər (heç bir `localhost` açılmır).
+Linux üçün anonim, ucdan-uca şifrələnmiş (E2E) qrup mesajlaşma proqramı. DM yoxdur, mesaj və fayllar 24 saatdan sonra bazadan tamamilə silinir. Qoşulmaq üçün sadəcə **10 rəqəmli qrup ID**, **nick** və **qrup şifrəsi** kifayətdir — heç bir `localhost`, URL, açar və ya `npm` lazım deyil.
 
-## Quraşdırma (Hazır paket — URL, açar və npm lazım deyil)
+## Quraşdırma
 
-1. GitHub **Releases** bölməsindən `quite-linux.tar.gz` faylını yükləyin.
-2. Terminalda açın və quraşdırın:
+GitHub **Releases** bölməsindən sisteminizə uyğun faylı yükləyin:
 
-```bash
-mkdir -p ~/quite && tar -xzf quite-linux.tar.gz -C ~/quite
-cd ~/quite
-bash install.sh
-```
-
-`install.sh` proqramı **Desktop**-a (**Quite** ikonu), **Proqramlar menyusuna** (*Internet → Quite*) və terminalda `quite` əmrinə əlavə edir.
-
-### Açmaq
-
-- **Desktop**-dakı **Quite** ikonuna klikləyin
-- və ya **Tətbiqlər menyusundan** **Quite** seçin
-- və ya terminalda yazın:
+### Kali / Ubuntu / Debian (`.deb`)
 
 ```bash
-quite
+sudo apt install ~/Downloads/quite_*.deb
 ```
+
+### Fedora (`.rpm`)
+
+```bash
+sudo dnf install ~/Downloads/quite-*.rpm
+```
+
+Quraşdırma bütün lazımi paketləri avtomatik yükləyir və **Quite**-ı proqramlar menyusuna əlavə edir.
+
+## Açmaq
+
+- **Tətbiqlər menyusundan** **Quite** seçin
+- və ya terminalda `quite` yazın
 
 ## Silmək (Uninstall)
 
+**Kali / Ubuntu / Debian:**
 ```bash
-rm -rf ~/quite ~/quite403 ~/.local/bin/quite ~/.local/bin/sessiz ~/.local/share/applications/quite.desktop ~/.local/share/applications/sessiz.desktop ~/Desktop/Quite.desktop ~/Desktop/Səssiz.desktop
+sudo apt remove quite
 ```
 
-## Mənbə kodundan quraşdırma (yalnız layihə sahibi üçün)
-
+**Fedora:**
 ```bash
-git clone https://github.com/PhoenixAze/quite403.git
-cd quite403
-bash install.sh
+sudo dnf remove quite
 ```
 
-### GitHub-da hazır Release hazırlamaq
-
-1. [supabase.com](https://supabase.com) saytında yeni layihə açın və **SQL Editor**-da [`supabase/schema.sql`](supabase/schema.sql) faylını **Run** edin.
-2. GitHub repoda **Settings → Secrets and variables → Actions** bölməsinə bu iki dəyəri əlavə edin:
-   - `VITE_SUPABASE_URL` — Supabase **Project URL**
-   - `VITE_SUPABASE_ANON_KEY` — Supabase **anon public key** (*`secret` / `service_role` yazmayın!*)
-3. Yeni release tag-ı göndərin:
-
+*(Əvvəlki əl ilə quraşdırılmış fayllar qalıbsa:)*
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+rm -rf ~/quite ~/quite403 ~/.local/bin/quite ~/.local/bin/sessiz ~/.local/share/applications/quite.desktop ~/.local/share/applications/sessiz.desktop ~/Desktop/Quite.desktop ~/Desktop/Səssiz.desktop ~/.local/share/icons/hicolor/scalable/apps/quite.svg
 ```
 
-GitHub Actions avtomatik olaraq `quite-linux.tar.gz` paketini **Releases** bölməsinə yükləyəcək.
+---
+
+## Layihə sahibi üçün (GitHub Release yaratmaq)
+
+1. Supabase **SQL Editor**-da [`supabase/schema.sql`](supabase/schema.sql) faylını **Run** edin.
+2. GitHub **Settings → Secrets and variables → Actions** bölməsində **Secrets** tabına əlavə edin:
+   - `VITE_SUPABASE_URL` — Supabase Project URL
+   - `VITE_SUPABASE_ANON_KEY` — Supabase **anon / publishable** public açar (*`secret` / `service_role` yazmayın*)
+3. Yeni tag göndərin:
+
+```bash
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+GitHub Actions avtomatik olaraq `.deb` və `.rpm` paketlərini **Releases** bölməsinə yükləyəcək.
