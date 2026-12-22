@@ -29,8 +29,8 @@
 ### Kali Linux / Ubuntu / Debian / Arch / Fedora üçün tez quraşdırma
 
 ```bash
-git clone https://github.com/<istifadeci-adin>/sessiz.git
-cd sessiz
+git clone https://github.com/PhoenixAze/quite403.git
+cd quite403
 chmod +x install.sh
 ./install.sh
 ```
@@ -57,8 +57,8 @@ Proqram avtomatik `http://localhost:3000` ünvanında açılacaq (brauzeri özü
 # Kali Linux / Debian / Ubuntu üçün sistem paketləri
 sudo apt update && sudo apt install -y git curl nodejs npm
 
-git clone https://github.com/<istifadeci-adin>/sessiz.git
-cd sessiz
+git clone https://github.com/PhoenixAze/quite403.git
+cd quite403
 npm install
 npm run build
 NODE_ENV=production ./node_modules/.bin/tsx server.ts
