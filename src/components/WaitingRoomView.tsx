@@ -104,10 +104,6 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
             <dt className="text-[#a1a9b8]">E2E açar izi</dt>
             <dd className="text-[#eceff4] font-mono tabular-nums">{pending.fingerprint}</dd>
           </div>
-          <div className="flex items-center justify-between gap-4">
-            <dt className="text-[#a1a9b8]">Server</dt>
-            <dd className="text-[#eceff4] font-mono truncate max-w-[220px]">{pending.server.url}</dd>
-          </div>
         </dl>
 
         <button

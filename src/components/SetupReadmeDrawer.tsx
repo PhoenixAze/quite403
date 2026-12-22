@@ -6,39 +6,26 @@ interface SetupReadmeDrawerProps {
   onClose: () => void;
 }
 
-const LINUX_QUICK_COMMANDS = `# 1. Asılılıqları quraşdırın (Ubuntu/Debian/Arch/Fedora)
-npm install
+const LINUX_QUICK_COMMANDS = `git clone https://github.com/PhoenixAze/quite403.git
+cd quite403
+bash install.sh`;
 
-# 2. Lokal E2E server + interfeys rejimi
-npm run dev
+const LAUNCH_COMMANDS = `# Terminaldan masaüstü pəncərəsi kimi aç:
+quite
 
-# 3. İstehsalat (production) yığımı
-npm run build
-npm start`;
+# və ya Tətbiqlər menyusu / Desktop-dakı "Quite" ikonuna klikləyin.`;
 
 const SUPABASE_STEPS = `1. https://supabase.com ünvanında yeni pulsuz layihə yaradın.
-2. SQL Editor bölməsini açın və layihədəki supabase/schema.sql faylını icra edin.
-3. Settings -> API bölməsindən "Project URL" və "anon public key" dəyərlərini götürün.
-4. Storage bölməsində "sessiz-files" bucket-nin yarandığını təsdiqləyin.
-5. Database -> Extensions bölməsində pg_cron aktiv olduğuna əmin olun (24 saatlıq avtomatik silinmə üçün).`;
-
-const DESKTOP_ENTRY = `[Desktop Entry]
-Name=Səssiz
-Comment=Anonim E2E Şifrələnmiş Qrup Mesajlaşması
-Exec=/usr/local/bin/sessiz
-Icon=network-wireless-encrypted
-Terminal=false
-Type=Application
-Categories=Network;InstantMessaging;`;
+2. SQL Editor bölməsini açın və layihədəki supabase/schema.sql faylının bütün məzmununu icra edin.
+3. Settings -> API bölməsindən "Project URL" və "anon public key" dəyərlərini .env faylına (və ya install.sh zamanı) yazın.
+4. Qrupa qoşulan dostlarınız artıq URL və açar yazmır — sadəcə 10 rəqəmli qrup ID, nick və şifrə kifayətdir.`;
 
 const SQL_SNIPPET = `-- supabase/schema.sql tam faylı layihənin kökündə yerləşir.
--- Əsas 24 saatlıq avtomatik silinmə cron işi:
-create extension if not exists pg_cron;
-
+-- Hər 15 dəqiqədən bir vaxtı bitmiş mesaj və faylları silir:
 select cron.schedule(
   'sessiz-24h-purge',
   '*/15 * * * *',
-  $$select public.sessiz_purge_expired();$$
+  'select public.sessiz_purge_expired();'
 );`;
 
 function CopyBlock({ label, code }: { label: string; code: string }) {
@@ -90,7 +77,7 @@ export function SetupReadmeDrawer({ open, onClose }: SetupReadmeDrawerProps) {
           <div className="flex items-center gap-2.5">
             <Terminal className="w-4 h-4 text-[#2f9e8f]" aria-hidden="true" />
             <h2 id="readme-drawer-title" className="text-base font-semibold text-[#eceff4]">
-              Linux Quraşdırma və Supabase SQL
+              Quite — Linux Quraşdırma və SQL
             </h2>
           </div>
           <button
@@ -107,26 +94,20 @@ export function SetupReadmeDrawer({ open, onClose }: SetupReadmeDrawerProps) {
           <section className="space-y-2">
             <h3 className="text-sm font-semibold text-[#eceff4]">Təhlükəsizlik modeli</h3>
             <p className="text-xs leading-relaxed text-[#a1a9b8]">
-              Səssiz proqramında DM (şəxsi yazışma), qeydiyyat və ya istifadəçi kataloqu yoxdur. Hər qrup 10 rəqəmli ID ilə yaradılır. Şifrədən PBKDF2 (120 000 dövr) ilə yalnız brauzerdə/cihazda saxlanılan AES-256-GCM açarı çıxarılır. Mesajlar və fayllar şifrəli göndərilir və 24 saatdan sonra bazadan tamamilə silinir.
+              Quite proqramında DM (şəxsi yazışma), qeydiyyat və lokal server yoxdur. Hər qrup 10 rəqəmli ID ilə yaradılır. Şifrədən PBKDF2 (120 000 dövr) ilə yalnız cihazın RAM yaddaşında saxlanılan AES-256-GCM açarı çıxarılır. Mesaj və fayllar şifrəli göndərilir və 24 saatdan sonra bazadan tamamilə silinir.
             </p>
           </section>
 
-          <CopyBlock label="01. Linux terminalında işə salma" code={LINUX_QUICK_COMMANDS} />
+          <CopyBlock label="01. Linux / Kali quraşdırma" code={LINUX_QUICK_COMMANDS} />
+
+          <CopyBlock label="02. Proqramı açmaq (localhost yoxdur)" code={LAUNCH_COMMANDS} />
 
           <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-[#eceff4]">02. Supabase serverinin qurulması</h3>
+            <h3 className="text-sm font-semibold text-[#eceff4]">03. Supabase layihəsi</h3>
             <p className="text-xs leading-relaxed text-[#a1a9b8] whitespace-pre-line">{SUPABASE_STEPS}</p>
           </section>
 
-          <CopyBlock label="03. 24 saatlıq avtomatik silinmə (supabase/schema.sql)" code={SQL_SNIPPET} />
-
-          <CopyBlock label="04. Linux masaüstü menyusu (linux/sessiz.desktop)" code={DESKTOP_ENTRY} />
-
-          <p className="text-xs text-[#768092] border-t border-[#262b35] pt-4">
-            Tam addım-addım AppImage / DEB paketləmə təlimatı layihənin kök qovluğundakı{' '}
-            <span className="font-mono text-[#a1a9b8]">README.md</span> və{' '}
-            <span className="font-mono text-[#a1a9b8]">supabase/schema.sql</span> fayllarında toplanıb.
-          </p>
+          <CopyBlock label="04. 24 saatlıq avtomatik silinmə" code={SQL_SNIPPET} />
         </div>
       </aside>
     </div>

@@ -1,108 +1,67 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Səssiz — Linux (Kali, Debian, Ubuntu, Arch, Fedora) üçün 1-əmrlə quraşdırıcı
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$APP_DIR"
 
-echo "==> Səssiz quraşdırılır ($APP_DIR)..."
+echo "==> Quite quraşdırılır..."
 
-install_node_apt() {
-  echo "==> Node.js 22 LTS quraşdırılır (Debian / Ubuntu / Kali Linux)..."
-  sudo apt-get update -y
-  sudo apt-get install -y ca-certificates curl gnupg
-  if [ ! -f /etc/apt/keyrings/nodesource.gpg ]; then
-    sudo mkdir -p /etc/apt/keyrings
-    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
-    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list >/dev/null
-    sudo apt-get update -y
-  fi
-  sudo apt-get install -y nodejs
-  if ! command -v npm >/dev/null 2>&1; then
-    echo "==> npm ayrıca quraşdırılır..."
-    sudo apt-get install -y npm
-  fi
+# 1. Yerli Linux pəncərəsi üçün GTK3 + WebKit2 yoxla (localhost/server açılmır)
+check_webkit() {
+  python3 -c "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('WebKit2', '4.1')" >/dev/null 2>&1 ||
+  python3 -c "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('WebKit2', '4.0')" >/dev/null 2>&1
 }
 
-NEED_NODE=1
-if command -v node >/dev/null 2>&1; then
-  NODE_MAJOR="$(node -v | sed 's/^v//' | cut -d. -f1)"
-  if [ "${NODE_MAJOR}" -ge 20 ]; then
-    NEED_NODE=0
-    echo "==> Node.js $(node -v) artıq mövcuddur."
-  else
-    echo "==> Köhnə Node.js versiyası tapıldı ($(node -v)). 22 LTS lazımdır."
-  fi
-fi
-
-if [ "$NEED_NODE" -eq 1 ]; then
-  if command -v apt-get >/dev/null 2>&1; then
-    install_node_apt
-  elif command -v pacman >/dev/null 2>&1; then
-    echo "==> Node.js quraşdırılır (Arch Linux)..."
-    sudo pacman -S --needed --noconfirm nodejs npm
-  elif command -v dnf >/dev/null 2>&1; then
-    echo "==> Node.js quraşdırılır (Fedora)..."
-    sudo dnf install -y nodejs npm
-  else
-    echo "XƏTA: Node.js 20+ tapılmadı. Zəhmət olmasa Node.js 20/22 LTS quraşdırıb yenidən cəhd edin."
-    exit 1
-  fi
-fi
-
-# Kali/Debian sistemlərində nodejs ayrıca paketdə gəldiyindən npm-i ayrıca yoxla
-if ! command -v npm >/dev/null 2>&1; then
-  echo "==> npm tapılmadı, quraşdırılır..."
+if ! command -v python3 >/dev/null 2>&1 || ! check_webkit; then
+  echo "==> Masaüstü pəncərə paketləri quraşdırılır (GTK3 / WebKit2)..."
   if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -y
-    sudo apt-get install -y npm
+    sudo apt-get install -y python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 || \
+      sudo apt-get install -y python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.0
   elif command -v pacman >/dev/null 2>&1; then
-    sudo pacman -S --needed --noconfirm npm
+    sudo pacman -S --needed --noconfirm python python-gobject gtk3 webkit2gtk-4.1
   elif command -v dnf >/dev/null 2>&1; then
-    sudo dnf install -y npm
+    sudo dnf install -y python3 python3-gobject gtk3 webkit2gtk4.1
   else
-    echo "XƏTA: npm tapılmadı. Zəhmət olmasa npm quraşdırıb yenidən cəhd edin."
+    echo "XƏTA: python3-gi və WebKit2 (4.1/4.0) paketlərini əl ilə quraşdırın."
     exit 1
   fi
 fi
 
-echo "==> Paketlər yüklənir (npm install)..."
-npm install
-
-echo "==> İnterfeys yığılır (npm run build)..."
-npm run build
-
-chmod +x "$APP_DIR/linux/start-sessiz.sh"
-
-# Terminaldan birbaşa "sessiz" yazaraq başlatmaq üçün symlink
-mkdir -p "$HOME/.local/bin"
-ln -sf "$APP_DIR/linux/start-sessiz.sh" "$HOME/.local/bin/sessiz"
-
-# Linux masaüstü menyusuna (.desktop) əlavə et
-mkdir -p "$HOME/.local/share/applications"
-cat > "$HOME/.local/share/applications/sessiz.desktop" <<EOF
-[Desktop Entry]
-Name=Səssiz
-Comment=Anonim, ucdan-uca şifrələnmiş (E2E) qrup mesajlaşması
-Exec=${APP_DIR}/linux/start-sessiz.sh
-Icon=network-wireless-encrypted
-Terminal=false
-Type=Application
-Categories=Network;InstantMessaging;Chat;
-Keywords=encrypted;chat;privacy;supabase;e2e;kali;linux;
-StartupNotify=true
+# 2. Yalnız hazır dist/ yoxdursa bir dəfə yığ (GitHub Releases paketində npm lazım olmur!)
+if [ ! -f "$APP_DIR/dist/index.html" ]; then
+  if [ ! -f "$APP_DIR/.env" ]; then
+    echo ""
+    echo "==> Supabase bağlantısı (bir dəfə daxil edilir, proqrama yerləşdirilir):"
+    read -r -p "Supabase Project URL: " SB_URL
+    read -r -p "Supabase anon public key: " SB_KEY
+    cat > "$APP_DIR/.env" <<EOF
+VITE_SUPABASE_URL="${SB_URL}"
+VITE_SUPABASE_ANON_KEY="${SB_KEY}"
 EOF
+    chmod 600 "$APP_DIR/.env"
+  fi
 
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+  if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    echo "==> Node.js və npm quraşdırılır (bir dəfəlik yığım üçün)..."
+    if command -v apt-get >/dev/null 2>&1; then
+      sudo apt-get update -y
+      sudo apt-get install -y nodejs npm
+    elif command -v pacman >/dev/null 2>&1; then
+      sudo pacman -S --needed --noconfirm nodejs npm
+    elif command -v dnf >/dev/null 2>&1; then
+      sudo dnf install -y nodejs npm
+    else
+      echo "XƏTA: Node.js və npm tapılmadı."
+      exit 1
+    fi
+  fi
+  echo "==> Proqram yığılır..."
+  npm install --legacy-peer-deps --no-audit --no-fund
+  npm run build
 fi
 
+# 3. Desktop və Proqramlar menyusuna əlavə et
+bash "$APP_DIR/linux/install-desktop.sh"
 echo ""
-echo "==> Quraşdırma tamamlandı!"
-echo "İşə salmaq üçün:"
-echo "  1) Terminalda:  $APP_DIR/linux/start-sessiz.sh"
-echo "  2) və ya:       sessiz   (əgər ~/.local/bin PATH-dadırsa)"
-echo "  3) və ya Tətbiqlər menyusundan 'Səssiz' açın."
-echo ""
-echo "Qeyd: Öz Supabase serverinizi qoşmaq üçün https://supabase.com ünvanında layihə yaradıb"
-echo "      supabase/schema.sql faylını SQL Editor-da icra edin."
+echo "==> Hazırdır! Quite pəncərəsini açmaq üçün Desktop-dakı ikona klikləyin və ya 'quite' yazın."

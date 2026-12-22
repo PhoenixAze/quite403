@@ -1,36 +1,34 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
+  Clock,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
   Plus,
   RefreshCw,
-  Server,
   ShieldCheck,
-  Clock,
 } from 'lucide-react';
 import type { PublicRoomRecord, ServerConfig } from '../types';
 import {
   formatRoomId,
   generateRoomId,
-  isSupabaseUrl,
-  normalizeServerUrl,
   validateNick,
   validatePassword,
   validateRoomId,
 } from '../lib/validation';
 import {
-  deriveRoomCrypto,
   decryptText,
+  deriveRoomCrypto,
   encryptText,
   randomSaltBase64,
   randomSessionId,
   randomToken,
 } from '../lib/crypto';
+import { resolveAppServerConfig } from '../lib/appConfig';
 import { createRoom, lookupRoom, submitJoinRequest } from '../lib/chatBackend';
 
 export type EntryMode = 'join-lookup' | 'join-auth' | 'create';
@@ -64,14 +62,9 @@ interface EntryViewProps {
 const VAULT_IMAGE = '/src/assets/images/sessiz_privacy_vault_1797960399460.jpg';
 
 export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryViewProps) {
-  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
-
   const [mode, setMode] = useState<EntryMode>('join-lookup');
-  const [serverUrl, setServerUrl] = useState('');
-  const [anonKey, setAnonKey] = useState('');
-  const [showAnonField, setShowAnonField] = useState(false);
 
-  // Join flow state
+  // Join flow state (ONLY Group ID -> Nick + Password -> Admin Approval)
   const [joinRoomId, setJoinRoomId] = useState('');
   const [foundRoom, setFoundRoom] = useState<PublicRoomRecord | null>(null);
   const [foundServer, setFoundServer] = useState<ServerConfig | null>(null);
@@ -91,20 +84,6 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const needsAnonKey = useMemo(() => {
-    if (!serverUrl.trim()) return showAnonField;
-    const norm = normalizeServerUrl(serverUrl, currentOrigin);
-    if (!norm.valid) return showAnonField;
-    return norm.mode === 'supabase' || isSupabaseUrl(norm.url) || showAnonField;
-  }, [serverUrl, currentOrigin, showAnonField]);
-
-  const fillBuiltInServer = () => {
-    setServerUrl(currentOrigin);
-    setAnonKey('');
-    setShowAnonField(false);
-    setError(null);
-  };
-
   const resetToJoinLookup = () => {
     setMode('join-lookup');
     setError(null);
@@ -117,40 +96,30 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
     e.preventDefault();
     setError(null);
 
-    const urlCheck = normalizeServerUrl(serverUrl, currentOrigin);
-    if (!urlCheck.valid) {
-      setError(urlCheck.error ?? 'Düzgün server URL daxil edin.');
-      return;
-    }
-    const idCheck = validateRoomId(joinRoomId);
-    if (!idCheck.valid) {
-      setError(idCheck.error ?? 'Qrup ID 10 rəqəm olmalıdır.');
-      return;
-    }
-    if (urlCheck.mode === 'supabase' && anonKey.trim().length < 16) {
-      setShowAnonField(true);
-      setError('Supabase layihəsinin ictimai Anon açarını (anon key) daxil edin.');
+    const resolved = resolveAppServerConfig();
+    if (!resolved.config) {
+      setError(resolved.error ?? 'Supabase bağlantısı qurulmayıb.');
       return;
     }
 
-    const config: ServerConfig = {
-      mode: urlCheck.mode,
-      url: urlCheck.url,
-      anonKey: urlCheck.mode === 'supabase' ? anonKey.trim() : undefined,
-    };
+    const idCheck = validateRoomId(joinRoomId);
+    if (!idCheck.valid) {
+      setError(idCheck.error ?? 'Qrup ID dəqiq 10 rəqəm olmalıdır.');
+      return;
+    }
 
     setBusy(true);
     try {
-      const room = await lookupRoom(config, idCheck.cleaned);
+      const room = await lookupRoom(resolved.config, idCheck.cleaned);
       if (!room) {
-        setError('Bu ID ilə qrup tapılmadı. Supabase URL və 10 rəqəmli ID-ni yoxlayın.');
+        setError('Bu ID ilə qrup tapılmadı. 10 rəqəmli ID-ni yoxlayın.');
         return;
       }
-      setFoundServer(config);
+      setFoundServer(resolved.config);
       setFoundRoom(room);
       setMode('join-auth');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Serverlə əlaqə qurula bilmədi.');
+      setError(err instanceof Error ? err.message : 'Qrup yoxlanarkən xəta baş verdi.');
     } finally {
       setBusy(false);
     }
@@ -173,7 +142,6 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
 
     setBusy(true);
     try {
-      // Derive AES key & verifier locally — raw password NEVER leaves this browser
       const derived = await deriveRoomCrypto(joinPassword, foundRoom.salt);
       if (derived.passwordVerifier !== foundRoom.passwordVerifier) {
         setError('Qrup şifrəsi yanlışdır. Yenidən yoxlayın.');
@@ -184,7 +152,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
       try {
         decryptedTitle = await decryptText(derived.key, foundRoom.titleCiphertext, foundRoom.titleIv);
       } catch {
-        // Fallback label if title cannot be parsed
+        // Fallback title
       }
 
       const sessionId = randomSessionId();
@@ -220,16 +188,12 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
     e.preventDefault();
     setError(null);
 
-    const urlCheck = normalizeServerUrl(serverUrl, currentOrigin);
-    if (!urlCheck.valid) {
-      setError(urlCheck.error ?? 'Düzgün Supabase / Server URL daxil edin.');
+    const resolved = resolveAppServerConfig();
+    if (!resolved.config) {
+      setError(resolved.error ?? 'Supabase bağlantısı qurulmayıb.');
       return;
     }
-    if (urlCheck.mode === 'supabase' && anonKey.trim().length < 16) {
-      setShowAnonField(true);
-      setError('Supabase layihəsinin ictimai Anon açarını (anon key) daxil edin.');
-      return;
-    }
+
     const idCheck = validateRoomId(createRoomId);
     if (!idCheck.valid) {
       setError(idCheck.error ?? '10 rəqəmli qrup ID daxil edin.');
@@ -250,12 +214,6 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
       return;
     }
 
-    const config: ServerConfig = {
-      mode: urlCheck.mode,
-      url: urlCheck.url,
-      anonKey: urlCheck.mode === 'supabase' ? anonKey.trim() : undefined,
-    };
-
     setBusy(true);
     try {
       const salt = randomSaltBase64(16);
@@ -267,7 +225,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
       const memberToken = randomToken(32);
       const adminSessionId = randomSessionId();
 
-      const room = await createRoom(config, {
+      const room = await createRoom(resolved.config, {
         id: idCheck.cleaned,
         titleCiphertext: encryptedTitle.ciphertext,
         titleIv: encryptedTitle.iv,
@@ -280,7 +238,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
       });
 
       onRoomCreated({
-        server: config,
+        server: resolved.config,
         room,
         roomTitle: titlePlain,
         nick: nickCheck.cleaned,
@@ -299,7 +257,6 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
 
   return (
     <div className="min-h-screen bg-[#0f1115] text-[#eceff4] flex flex-col">
-      {/* Compact Linux-style single-row top bar */}
       <header className="w-full border-b border-[#262b35] bg-[#15181e]/90 px-6 lg:px-10 h-16 flex items-center justify-between gap-8 shrink-0">
         <a
           href="#top"
@@ -309,7 +266,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
           }}
           className="text-lg font-semibold tracking-tight text-[#eceff4] whitespace-nowrap shrink-0"
         >
-          Səssiz
+          Quite
         </a>
 
         <nav className="hidden md:flex items-center gap-6 text-sm text-[#a1a9b8]">
@@ -352,23 +309,21 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
           className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#eceff4] bg-[#1c2028] border border-[#262b35] rounded-lg hover:border-[#343b48] transition-colors whitespace-nowrap shrink-0"
         >
           <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
-          Linux Quraşdırma
+          Quraşdırma
         </button>
       </header>
 
-      {/* Main 2-column full-viewport desktop layout */}
       <main className="flex-1 w-full max-w-[1280px] mx-auto px-6 lg:px-10 py-10 lg:py-14 grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
-        {/* Left info & visual column */}
         <section className="lg:col-span-6 flex flex-col justify-between gap-8">
           <div className="space-y-5">
             <p className="text-xs text-[#a1a9b8]">
-              Linux masaüstü və veb üçün · Supabase · DM yoxdur
+              Linux masaüstü · E2E Şifrələnmiş · DM yoxdur
             </p>
             <h1 className="text-3xl sm:text-4xl lg:text-[2.4rem] font-semibold leading-[1.18] tracking-tight text-[#eceff4] [text-wrap:balance]">
               Anonim, <span className="whitespace-nowrap">ucdan-uca</span> şifrələnmiş qrup mesajlaşması.
             </h1>
             <p className="text-[15px] leading-relaxed text-[#a1a9b8] max-w-[54ch]">
-              Hesab, telefon nömrəsi və ya şəxsi mesaj (DM) anlayışı yoxdur. Qrupa daxil olmaq üçün server ünvanını, 10 rəqəmli ID-ni, şifrəni bilməli və adminin təsdiqini almalısınız.
+              Hesab, telefon nömrəsi və ya şəxsi mesaj (DM) anlayışı yoxdur. Qrupa daxil olmaq üçün sadəcə 10 rəqəmli qrup ID-sini, şifrəni bilməli və adminin təsdiqini almalısınız.
             </p>
           </div>
 
@@ -404,7 +359,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
                 <span>E2E Şifrələmə</span>
               </div>
               <p className="text-xs leading-relaxed text-[#a1a9b8]">
-                Mesaj və fayllar cihazda şifrələnir; server yalnız anlaşılmaz kod saxlayır.
+                Mesaj və fayllar cihazda şifrələnir; bazada yalnız şifrəli kod qalır.
               </p>
             </div>
             <div className="space-y-1.5">
@@ -428,60 +383,18 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
           </div>
         </section>
 
-        {/* Right interactive auth / join / create panel */}
         <section className="lg:col-span-6 flex flex-col justify-center">
           <div className="w-full rounded-xl border border-[#262b35] bg-[#15181e] p-6 sm:p-8 flex flex-col gap-6">
-            {/* Step 1: Join via URL & 10-digit ID */}
             {mode === 'join-lookup' && (
               <>
                 <div className="space-y-1.5">
                   <h2 className="text-xl font-semibold text-[#eceff4]">Söhbətə qoşul</h2>
                   <p className="text-sm text-[#a1a9b8]">
-                    Supabase layihə URL-sini və qrupun 10 rəqəmli ID-sini daxil edin.
+                    Qoşulmaq üçün qrupun 10 rəqəmli ID-sini daxil edin.
                   </p>
                 </div>
 
                 <form onSubmit={handleLookup} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label htmlFor="join-url" className="text-xs font-medium text-[#eceff4]">
-                        Supabase URL
-                      </label>
-                      <button
-                        type="button"
-                        onClick={fillBuiltInServer}
-                        className="text-xs text-[#2f9e8f] hover:text-[#38b2a2] transition-colors whitespace-nowrap"
-                      >
-                        Lokal serveri doldur
-                      </button>
-                    </div>
-                    <input
-                      id="join-url"
-                      type="url"
-                      required
-                      value={serverUrl}
-                      onChange={(e) => setServerUrl(e.target.value)}
-                      placeholder="https://layiheniz.supabase.co"
-                      className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors font-mono"
-                    />
-                  </div>
-
-                  {needsAnonKey && (
-                    <div className="space-y-1.5">
-                      <label htmlFor="join-anon" className="text-xs font-medium text-[#eceff4]">
-                        Supabase Anon açar (public anon key)
-                      </label>
-                      <input
-                        id="join-anon"
-                        type="password"
-                        value={anonKey}
-                        onChange={(e) => setAnonKey(e.target.value)}
-                        placeholder="eyJhbGciOiJIUzI1NiIs..."
-                        className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors font-mono"
-                      />
-                    </div>
-                  )}
-
                   <div className="space-y-1.5">
                     <label htmlFor="join-room-id" className="text-xs font-medium text-[#eceff4]">
                       Qrup ID (10 rəqəm)
@@ -495,20 +408,9 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
                       value={joinRoomId}
                       onChange={(e) => setJoinRoomId(e.target.value.replace(/[^\d\s]/g, ''))}
                       placeholder="482 910 3745"
-                      className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-base text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors font-mono tabular-nums tracking-wider"
+                      className="w-full h-12 px-4 rounded-lg bg-[#0f1115] border border-[#262b35] text-lg text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors font-mono tabular-nums tracking-wider"
                     />
                   </div>
-
-                  {!needsAnonKey && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAnonField(true)}
-                      className="inline-flex items-center gap-1.5 text-xs text-[#a1a9b8] hover:text-[#eceff4] transition-colors"
-                    >
-                      <Server className="w-3.5 h-3.5" aria-hidden="true" />
-                      Özəl Supabase anon açarı əlavə et
-                    </button>
-                  )}
 
                   {error && (
                     <div
@@ -538,7 +440,6 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
                     onClick={() => {
                       setMode('create');
                       setError(null);
-                      if (!serverUrl) setServerUrl(currentOrigin);
                     }}
                     className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg bg-[#1c2028] border border-[#262b35] hover:border-[#343b48] text-sm font-medium text-[#eceff4] transition-colors whitespace-nowrap"
                   >
@@ -549,14 +450,13 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
               </>
             )}
 
-            {/* Step 2: Room exists -> Enter Password & Choose Nick */}
             {mode === 'join-auth' && foundRoom && foundServer && (
               <>
                 <div className="flex items-start justify-between gap-4">
                   <div className="space-y-1">
                     <h2 className="text-xl font-semibold text-[#eceff4]">Qrup tapıldı</h2>
                     <p className="text-xs text-[#a1a9b8] font-mono tabular-nums">
-                      ID: {formatRoomId(foundRoom.id)} · {foundServer.mode === 'supabase' ? 'Supabase' : 'Lokal Server'}
+                      ID: {formatRoomId(foundRoom.id)}
                     </p>
                   </div>
                   <button
@@ -598,7 +498,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
                         required
                         value={joinPassword}
                         onChange={(e) => setJoinPassword(e.target.value)}
-                        placeholder="E2E şifrəsini daxil edin"
+                        placeholder="Adminin verdiyi şifrəni daxil edin"
                         className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors"
                       />
                       <button
@@ -636,14 +536,13 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
               </>
             )}
 
-            {/* Create new group */}
             {mode === 'create' && (
               <>
                 <div className="flex items-start justify-between gap-4">
                   <div className="space-y-1">
                     <h2 className="text-xl font-semibold text-[#eceff4]">Yeni şifrəli qrup yarat</h2>
                     <p className="text-xs text-[#a1a9b8]">
-                      URL və 10 rəqəmli ID ilə yalnız admin təsdiqli anonim qrup qurun.
+                      10 rəqəmli ID və şifrə təyin edib dostlarınızla paylaşın.
                     </p>
                   </div>
                   <button
@@ -657,46 +556,6 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
                 </div>
 
                 <form onSubmit={handleCreateSubmit} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label htmlFor="create-url" className="text-xs font-medium text-[#eceff4]">
-                        Supabase URL
-                      </label>
-                      <button
-                        type="button"
-                        onClick={fillBuiltInServer}
-                        className="text-xs text-[#2f9e8f] hover:text-[#38b2a2] transition-colors whitespace-nowrap"
-                      >
-                        Lokal serveri doldur
-                      </button>
-                    </div>
-                    <input
-                      id="create-url"
-                      type="url"
-                      required
-                      value={serverUrl}
-                      onChange={(e) => setServerUrl(e.target.value)}
-                      placeholder="https://layiheniz.supabase.co"
-                      className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors font-mono"
-                    />
-                  </div>
-
-                  {needsAnonKey && (
-                    <div className="space-y-1.5">
-                      <label htmlFor="create-anon" className="text-xs font-medium text-[#eceff4]">
-                        Supabase Anon açar
-                      </label>
-                      <input
-                        id="create-anon"
-                        type="password"
-                        value={anonKey}
-                        onChange={(e) => setAnonKey(e.target.value)}
-                        placeholder="eyJhbGciOiJIUzI1NiIs..."
-                        className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors font-mono"
-                      />
-                    </div>
-                  )}
-
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
@@ -737,7 +596,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
                         maxLength={24}
                         value={createNick}
                         onChange={(e) => setCreateNick(e.target.value)}
-                        placeholder="məs: admin_linus"
+                        placeholder="məs: admin_tux"
                         className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none"
                       />
                     </div>
@@ -753,7 +612,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
                       maxLength={40}
                       value={createTitle}
                       onChange={(e) => setCreateTitle(e.target.value)}
-                      placeholder="məs: Təhlükəsizlik Komandası"
+                      placeholder="məs: Dostlar"
                       className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none"
                     />
                   </div>

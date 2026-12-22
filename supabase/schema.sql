@@ -1,5 +1,5 @@
 -- ============================================================================
--- Səssiz — Anonim, E2E Şifrələnmiş Supabase Qrup Mesajlaşma Sxemi
+-- Quite — Anonim, E2E Şifrələnmiş Supabase Qrup Mesajlaşma Sxemi
 -- ============================================================================
 -- Yeni Supabase layihəsində SQL Editor bölməsinə yapışdırıb RUN edin.
 -- Bu skript idempotentdir (təkrar icra olunsa da xəta vermir).
@@ -74,6 +74,16 @@ create index if not exists idx_files_room_expires on public.encrypted_files (roo
 create index if not exists idx_join_requests_room_status on public.join_requests (room_id, status);
 
 -- ============================================================================
+-- Rol İcazələri (yeni Supabase layihələrində 'permission denied' olmaması üçün)
+-- ============================================================================
+grant usage on schema public to anon, authenticated;
+grant select, insert on public.rooms to anon, authenticated;
+grant select, insert on public.members to anon, authenticated;
+grant select, insert on public.join_requests to anon, authenticated;
+grant select, insert on public.messages to anon, authenticated;
+grant select, insert on public.encrypted_files to anon, authenticated;
+
+-- ============================================================================
 -- Row Level Security (RLS)
 -- ============================================================================
 alter table public.rooms enable row level security;
@@ -83,33 +93,33 @@ alter table public.encrypted_files enable row level security;
 alter table public.messages enable row level security;
 
 drop policy if exists "rooms_read" on public.rooms;
-create policy "rooms_read" on public.rooms for select using (true);
+create policy "rooms_read" on public.rooms for select to anon, authenticated using (true);
 drop policy if exists "rooms_insert" on public.rooms;
-create policy "rooms_insert" on public.rooms for insert with check (true);
+create policy "rooms_insert" on public.rooms for insert to anon, authenticated with check (true);
 drop policy if exists "rooms_delete_rpc" on public.rooms;
-create policy "rooms_delete_rpc" on public.rooms for delete using (false);
+create policy "rooms_delete_rpc" on public.rooms for delete to anon, authenticated using (false);
 
 drop policy if exists "members_read" on public.members;
-create policy "members_read" on public.members for select using (true);
+create policy "members_read" on public.members for select to anon, authenticated using (true);
 drop policy if exists "members_insert" on public.members;
-create policy "members_insert" on public.members for insert with check (role = 'admin');
+create policy "members_insert" on public.members for insert to anon, authenticated with check (role = 'admin');
 
 drop policy if exists "join_req_read" on public.join_requests;
-create policy "join_req_read" on public.join_requests for select using (expires_at > now());
+create policy "join_req_read" on public.join_requests for select to anon, authenticated using (expires_at > now());
 drop policy if exists "join_req_insert" on public.join_requests;
-create policy "join_req_insert" on public.join_requests for insert with check (status = 'pending');
+create policy "join_req_insert" on public.join_requests for insert to anon, authenticated with check (status = 'pending');
 
 drop policy if exists "messages_read_active" on public.messages;
-create policy "messages_read_active" on public.messages for select using (expires_at > now());
+create policy "messages_read_active" on public.messages for select to anon, authenticated using (expires_at > now());
 drop policy if exists "messages_insert_active" on public.messages;
-create policy "messages_insert_active" on public.messages for insert with check (expires_at > now());
+create policy "messages_insert_active" on public.messages for insert to anon, authenticated with check (expires_at > now());
 drop policy if exists "messages_delete_rpc" on public.messages;
-create policy "messages_delete_rpc" on public.messages for delete using (false);
+create policy "messages_delete_rpc" on public.messages for delete to anon, authenticated using (false);
 
 drop policy if exists "files_read_active" on public.encrypted_files;
-create policy "files_read_active" on public.encrypted_files for select using (expires_at > now());
+create policy "files_read_active" on public.encrypted_files for select to anon, authenticated using (expires_at > now());
 drop policy if exists "files_insert_active" on public.encrypted_files;
-create policy "files_insert_active" on public.encrypted_files for insert with check (expires_at > now());
+create policy "files_insert_active" on public.encrypted_files for insert to anon, authenticated with check (expires_at > now());
 
 -- ============================================================================
 -- Təhlükəsiz Admin və Üzv RPC Funksiyaları (SHA-256 token doğrulaması ilə)
@@ -289,6 +299,12 @@ begin
 end;
 $$;
 
+grant execute on function public.sessiz_decide_join_request(text, uuid, text, text) to anon, authenticated;
+grant execute on function public.sessiz_remove_member(text, text, text) to anon, authenticated;
+grant execute on function public.sessiz_delete_message(text, uuid, text) to anon, authenticated;
+grant execute on function public.sessiz_destroy_room(text, text) to anon, authenticated;
+grant execute on function public.sessiz_purge_expired() to anon, authenticated;
+
 -- pg_cron avtomatik təmizləmə (aktiv deyilsə xəta vermədən xəbərdarlıq göstərir)
 do $$
 begin
@@ -316,15 +332,15 @@ on conflict (id) do nothing;
 
 drop policy if exists "sessiz_files_insert" on storage.objects;
 create policy "sessiz_files_insert" on storage.objects
-  for insert with check (bucket_id = 'sessiz-files');
+  for insert to anon, authenticated with check (bucket_id = 'sessiz-files');
 
 drop policy if exists "sessiz_files_select" on storage.objects;
 create policy "sessiz_files_select" on storage.objects
-  for select using (bucket_id = 'sessiz-files');
+  for select to anon, authenticated using (bucket_id = 'sessiz-files');
 
 drop policy if exists "sessiz_files_delete" on storage.objects;
 create policy "sessiz_files_delete" on storage.objects
-  for delete using (bucket_id = 'sessiz-files');
+  for delete to anon, authenticated using (bucket_id = 'sessiz-files');
 
 -- ============================================================================
 -- Supabase Realtime Aktivləşdirilməsi (təkrar icrada xəta vermir)
