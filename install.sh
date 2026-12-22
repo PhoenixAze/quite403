@@ -18,6 +18,10 @@ install_node_apt() {
     sudo apt-get update -y
   fi
   sudo apt-get install -y nodejs
+  if ! command -v npm >/dev/null 2>&1; then
+    echo "==> npm ayrıca quraşdırılır..."
+    sudo apt-get install -y npm
+  fi
 }
 
 NEED_NODE=1
@@ -42,6 +46,22 @@ if [ "$NEED_NODE" -eq 1 ]; then
     sudo dnf install -y nodejs npm
   else
     echo "XƏTA: Node.js 20+ tapılmadı. Zəhmət olmasa Node.js 20/22 LTS quraşdırıb yenidən cəhd edin."
+    exit 1
+  fi
+fi
+
+# Kali/Debian sistemlərində nodejs ayrıca paketdə gəldiyindən npm-i ayrıca yoxla
+if ! command -v npm >/dev/null 2>&1; then
+  echo "==> npm tapılmadı, quraşdırılır..."
+  if command -v apt-get >/dev/null 2>&1; then
+    sudo apt-get update -y
+    sudo apt-get install -y npm
+  elif command -v pacman >/dev/null 2>&1; then
+    sudo pacman -S --needed --noconfirm npm
+  elif command -v dnf >/dev/null 2>&1; then
+    sudo dnf install -y npm
+  else
+    echo "XƏTA: npm tapılmadı. Zəhmət olmasa npm quraşdırıb yenidən cəhd edin."
     exit 1
   fi
 fi
