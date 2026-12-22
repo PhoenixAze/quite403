@@ -27,6 +27,7 @@ ICON_PATH = SCRIPT_DIR / "quite.svg"
 try:
     import gi
 
+    gi.require_version("Gdk", "3.0")
     gi.require_version("Gtk", "3.0")
     WEBKIT_VERSION = None
     for candidate_ver in ("4.1", "4.0"):
@@ -39,7 +40,7 @@ try:
     if WEBKIT_VERSION is None:
         raise ImportError("WebKit2 4.1 və ya 4.0 tapılmadı")
     from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
-except ImportError as exc:
+except (ImportError, ValueError) as exc:
     sys.stderr.write(f"XƏTA: GTK3 / WebKit2 Python paketləri tapılmadı ({exc}).\n")
     sys.stderr.write("Kali / Debian / Ubuntu: sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1\n")
     sys.stderr.write("Fedora:                 sudo dnf install python3-gobject gtk3 webkit2gtk4.1\n")
