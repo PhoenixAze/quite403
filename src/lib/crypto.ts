@@ -61,7 +61,12 @@ export interface DerivedRoomCrypto {
  * password verification hash from the user's room password and public room salt.
  * The raw password never leaves the device.
  */
-export async function deriveRoomCrypto(password: string, saltBase64: string): Promise<DerivedRoomCrypto> {
+export async function deriveRoomCrypto(
+  password: string,
+  saltBase64: string,
+  options?: { extractable?: boolean }
+): Promise<DerivedRoomCrypto> {
+  const extractable = options?.extractable ?? false;
   const saltBytes = base64ToBytes(saltBase64);
   const keyMaterial = await globalThis.crypto.subtle.importKey(
     'raw',
@@ -71,7 +76,7 @@ export async function deriveRoomCrypto(password: string, saltBase64: string): Pr
     ['deriveKey', 'deriveBits']
   );
 
-  // Key for AES-GCM encryption (non-extractable)
+  // Key for AES-GCM encryption
   const key = await globalThis.crypto.subtle.deriveKey(
     {
       name: 'PBKDF2',
@@ -81,7 +86,7 @@ export async function deriveRoomCrypto(password: string, saltBase64: string): Pr
     },
     keyMaterial,
     { name: 'AES-GCM', length: 256 },
-    false,
+    extractable,
     ['encrypt', 'decrypt']
   );
 
@@ -104,6 +109,23 @@ export async function deriveRoomCrypto(password: string, saltBase64: string): Pr
   const fingerprint = `${fpHash.slice(0, 4)}-${fpHash.slice(4, 8)}-${fpHash.slice(8, 12)}`.toUpperCase();
 
   return { key, passwordVerifier, fingerprint };
+}
+
+export async function exportRoomKeyJwk(key: CryptoKey): Promise<JsonWebKey> {
+  return globalThis.crypto.subtle.exportKey('jwk', key);
+}
+
+export async function importRoomKeyJwk(
+  jwk: JsonWebKey,
+  extractable = true
+): Promise<CryptoKey> {
+  return globalThis.crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'AES-GCM', length: 256 },
+    extractable,
+    ['encrypt', 'decrypt']
+  );
 }
 
 export async function encryptText(

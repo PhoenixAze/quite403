@@ -95,5 +95,6 @@ export interface PendingSession {
   sessionId: string;
   memberToken: string;
   fingerprint: string;
+  expiresAt?: string;
   key: CryptoKey;
 }

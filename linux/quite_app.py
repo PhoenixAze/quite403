@@ -139,6 +139,60 @@ def _on_decide_policy(_webview, decision, decision_type) -> bool:
     return False
 
 
+def _sanitize_download_name(suggested: str | None) -> str:
+    base = Path(suggested or "quite-fayl").name
+    cleaned = "".join(ch for ch in base if ord(ch) >= 32 and ch not in '/\\').strip()
+    return cleaned[:120] or "quite-fayl"
+
+
+def _unique_download_path(directory: Path, filename: str) -> Path:
+    candidate = directory / filename
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    for idx in range(1, 1000):
+        alt = directory / f"{stem} ({idx}){suffix}"
+        if not alt.exists():
+            return alt
+    return directory / f"{stem}-{os.getpid()}{suffix}"
+
+
+def _on_decide_destination(download, suggested_filename: str) -> bool:
+    downloads_raw = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+    downloads_dir = Path(downloads_raw) if downloads_raw else (Path.home() / "Downloads")
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = _sanitize_download_name(suggested_filename)
+    dest_path = _unique_download_path(downloads_dir, safe_name)
+    download.set_destination(dest_path.as_uri())
+    return True
+
+
+def _on_download_started(_context, download) -> None:
+    download.connect("decide-destination", _on_decide_destination)
+
+
+def _create_persistent_context() -> "WebKit2.WebContext":
+    data_base = Path(GLib.get_user_data_dir()) / "quite" / "webview"
+    cache_base = Path(GLib.get_user_cache_dir()) / "quite" / "webview"
+    try:
+        data_base.mkdir(parents=True, exist_ok=True)
+        cache_base.mkdir(parents=True, exist_ok=True)
+        os.chmod(data_base.parent, 0o700)
+        os.chmod(data_base, 0o700)
+    except OSError:
+        pass
+
+    try:
+        data_manager = WebKit2.WebsiteDataManager(
+            base_data_directory=str(data_base),
+            base_cache_directory=str(cache_base),
+        )
+        return WebKit2.WebContext.new_with_website_data_manager(data_manager)
+    except Exception:
+        return WebKit2.WebContext.get_default()
+
+
 def _on_load_failed(_webview, _event, failing_uri: str, error) -> bool:
     sys.stderr.write(f"XƏTA: Səhifə yüklənmədi ({failing_uri}): {error}\n")
     return False
@@ -175,12 +229,13 @@ def main() -> None:
     GLib.set_prgname("quite")
     GLib.set_application_name("Quite")
 
-    context = WebKit2.WebContext.get_default()
+    context = _create_persistent_context()
     security = context.get_security_manager()
     # quite:// sxemini Secure Context edirik ki, Web Crypto (AES-256-GCM) tam işləsin
     context.register_uri_scheme("quite", _on_uri_request)
     security.register_uri_scheme_as_secure("quite")
     security.register_uri_scheme_as_cors_enabled("quite")
+    context.connect("download-started", _on_download_started)
 
     settings = WebKit2.Settings()
     settings.set_enable_javascript(True)
@@ -188,6 +243,14 @@ def main() -> None:
     settings.set_enable_developer_extras(False)
     settings.set_allow_file_access_from_file_urls(False)
     settings.set_enable_write_console_messages_to_stdout(False)
+    try:
+        settings.set_enable_html5_local_storage(True)
+    except Exception:
+        pass
+    try:
+        settings.set_enable_html5_database(True)
+    except Exception:
+        pass
 
     webview = WebKit2.WebView.new_with_context(context)
     webview.set_settings(settings)

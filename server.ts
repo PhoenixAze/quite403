@@ -463,6 +463,10 @@ async function startServer() {
   // List active members (requires approved member or admin token)
   app.get('/api/relay/rooms/:roomId/members', (req, res) => {
     const { roomId } = req.params;
+    if (!rooms.has(roomId)) {
+      res.status(404).json({ error: 'Qrup tapılmadı və ya silinib.' });
+      return;
+    }
     const token = getBearerToken(req);
     const isAdmin = verifyAdmin(roomId, token);
     const member = verifyMember(roomId, token);
@@ -504,6 +508,10 @@ async function startServer() {
   // List non-expired encrypted messages
   app.get('/api/relay/rooms/:roomId/messages', (req, res) => {
     const { roomId } = req.params;
+    if (!rooms.has(roomId)) {
+      res.status(404).json({ error: 'Qrup tapılmadı və ya silinib.' });
+      return;
+    }
     const token = getBearerToken(req);
     if (!verifyAdmin(roomId, token) && !verifyMember(roomId, token)) {
       res.status(403).json({ error: 'Giriş icazəniz yoxdur.' });
@@ -516,6 +524,10 @@ async function startServer() {
   // Post encrypted message (strictly ciphertext + IV)
   app.post('/api/relay/rooms/:roomId/messages', (req, res) => {
     const { roomId } = req.params;
+    if (!rooms.has(roomId)) {
+      res.status(404).json({ error: 'Qrup tapılmadı və ya silinib.' });
+      return;
+    }
     const token = getBearerToken(req);
     const member = verifyMember(roomId, token);
     if (!member) {
@@ -546,7 +558,10 @@ async function startServer() {
     const roomMsgs = messages.get(roomId) ?? [];
     roomMsgs.push(msg);
     if (roomMsgs.length > MAX_MESSAGES_PER_ROOM) {
-      roomMsgs.splice(0, roomMsgs.length - MAX_MESSAGES_PER_ROOM);
+      const removed = roomMsgs.splice(0, roomMsgs.length - MAX_MESSAGES_PER_ROOM);
+      for (const oldMsg of removed) {
+        if (oldMsg.fileId) files.delete(oldMsg.fileId);
+      }
     }
     messages.set(roomId, roomMsgs);
     broadcastRoom(roomId, 'message:created', msg);
@@ -650,6 +665,10 @@ async function startServer() {
   // Admin: destroy entire room immediately
   app.delete('/api/relay/rooms/:roomId', (req, res) => {
     const { roomId } = req.params;
+    if (!rooms.has(roomId)) {
+      res.status(404).json({ error: 'Qrup tapılmadı.' });
+      return;
+    }
     if (!verifyAdmin(roomId, getBearerToken(req))) {
       res.status(403).json({ error: 'Yalnız admin qrupu tam silə bilər.' });
       return;
@@ -662,6 +681,17 @@ async function startServer() {
       if (f.roomId === roomId) files.delete(fId);
     }
     broadcastRoom(roomId, 'room:destroyed', { roomId });
+    const clients = sseClients.get(roomId);
+    if (clients) {
+      for (const clientRes of clients) {
+        try {
+          clientRes.end();
+        } catch {
+          // ignore already-closed stream
+        }
+      }
+      sseClients.delete(roomId);
+    }
     res.json({ ok: true });
   });
 

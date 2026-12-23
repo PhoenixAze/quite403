@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BookOpen,
   Check,
   Clock,
   Copy,
@@ -33,12 +32,14 @@ import {
   fetchMembers,
   fetchMessages,
   fetchPendingRequests,
+  lookupRoom,
   removeMember,
   sendEncryptedMessage,
   subscribeToRoom,
   triggerPurge,
   uploadEncryptedFile,
 } from '../lib/chatBackend';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { decryptBytes, decryptText, encryptBytes, encryptText } from '../lib/crypto';
 import {
   formatClockTime,
@@ -58,10 +59,9 @@ import {
 interface ChatRoomViewProps {
   session: ActiveSession;
   onExit: (reason?: string) => void;
-  onOpenDocs: () => void;
 }
 
-export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps) {
+export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [pendingRequests, setPendingRequests] = useState<JoinRequestRecord[]>([]);
@@ -80,14 +80,33 @@ export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps)
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const previewUrlsRef = useRef<Record<string, string>>({});
-  previewUrlsRef.current = previewUrls;
+  const noticeTimerRef = useRef<number | null>(null);
 
   const isAdmin = session.role === 'admin' && Boolean(session.adminToken);
   const maxFileBytes = session.server.mode === 'relay' ? MAX_RELAY_FILE_BYTES : MAX_SUPABASE_FILE_BYTES;
 
+  useEffect(() => {
+    previewUrlsRef.current = previewUrls;
+  }, [previewUrls]);
+
+  const revokePreviewUrl = useCallback((msgId: string) => {
+    setPreviewUrls((prev) => {
+      const url = prev[msgId];
+      if (!url) return prev;
+      URL.revokeObjectURL(url);
+      const next = { ...prev };
+      delete next[msgId];
+      return next;
+    });
+  }, []);
+
   const showNotice = useCallback((kind: 'info' | 'error', text: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
     setNotice({ kind, text });
-    window.setTimeout(() => {
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
       setNotice((prev) => (prev?.text === text ? null : prev));
     }, 4000);
   }, []);
@@ -125,9 +144,12 @@ export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps)
     [session.key]
   );
 
-  // Revoke decrypted image object URLs on unmount to keep memory clean
+  // Revoke decrypted image object URLs and clear notice timers on unmount
   useEffect(() => {
     return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
       for (const url of Object.values(previewUrlsRef.current)) {
         URL.revokeObjectURL(url);
       }
@@ -140,24 +162,44 @@ export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps)
       const current = Date.now();
       setNowMs(current);
       setMessages((prev) => {
-        const filtered = prev.filter((m) => !isExpired(m.expiresAt, current));
-        return filtered.length === prev.length ? prev : filtered;
+        const expired = prev.filter((m) => isExpired(m.expiresAt, current));
+        if (expired.length === 0) return prev;
+        for (const msg of expired) {
+          if (previewUrlsRef.current[msg.id]) {
+            revokePreviewUrl(msg.id);
+          }
+        }
+        return prev.filter((m) => !isExpired(m.expiresAt, current));
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [revokePreviewUrl]);
 
-  // Initial load + real-time subscription
+  // Initial load + real-time subscription + session validity check on restore
   useEffect(() => {
     let active = true;
 
-    async function loadInitial() {
-      setLoading(true);
+    async function syncRoomState(showLoader: boolean) {
+      if (showLoader) setLoading(true);
       try {
+        const existingRoom = await lookupRoom(session.server, session.roomId);
+        if (!active) return;
+        if (!existingRoom) {
+          onExit('Bu qrup artıq mövcud deyil və ya silinib.');
+          return;
+        }
+
         const [rawMessages, initialMembers] = await Promise.all([
           fetchMessages(session.server, session.roomId, session.memberToken),
           fetchMembers(session.server, session.roomId, session.memberToken),
         ]);
+        if (!active) return;
+
+        if (!initialMembers.some((m) => m.sessionId === session.sessionId)) {
+          onExit('Siz artıq bu qrupun üzvü deyilsiniz. Şifrə açarı silindi.');
+          return;
+        }
+
         const decrypted = await Promise.all(
           rawMessages.filter((m) => !isExpired(m.expiresAt)).map(decryptMessageRecord)
         );
@@ -178,11 +220,18 @@ export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps)
           showNotice('error', err instanceof Error ? err.message : 'Qrup məlumatları yüklənmədi.');
         }
       } finally {
-        if (active) setLoading(false);
+        if (active && showLoader) setLoading(false);
       }
     }
 
-    void loadInitial();
+    void syncRoomState(true);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncRoomState(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
 
     const unsubscribe = subscribeToRoom(
       session.server,
@@ -201,11 +250,13 @@ export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps)
         },
         onMessageDeleted: (id) => {
           if (!active) return;
+          revokePreviewUrl(id);
           setMessages((prev) => prev.filter((m) => m.id !== id));
         },
         onMessagesPurged: (ids) => {
           if (!active) return;
           const idSet = new Set(ids);
+          for (const id of ids) revokePreviewUrl(id);
           setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
         },
         onJoinRequestCreated: (req) => {
@@ -246,21 +297,22 @@ export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps)
 
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
       unsubscribe();
     };
-  }, [session, isAdmin, decryptMessageRecord, onExit, showNotice]);
+  }, [session, isAdmin, decryptMessageRecord, onExit, revokePreviewUrl, showNotice]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
   const handleCopyRoomId = async () => {
-    try {
-      await navigator.clipboard.writeText(session.roomId);
+    const ok = await copyTextToClipboard(session.roomId);
+    if (ok) {
       setCopiedId(true);
-      setTimeout(() => setCopiedId(false), 1800);
-    } catch {
-      showNotice('error', 'Kopyalamağa brauzer icazə vermədi.');
+      window.setTimeout(() => setCopiedId(false), 1800);
+    } else {
+      showNotice('error', 'Kopyalamağa sistem icazə vermədi.');
     }
   };
 
@@ -464,6 +516,7 @@ export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps)
         msgId,
         session.adminToken ?? session.memberToken
       );
+      revokePreviewUrl(msgId);
       setMessages((prev) => prev.filter((m) => m.id !== msgId));
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Mesaj silinmədi.');
@@ -639,15 +692,6 @@ export function ChatRoomView({ session, onExit, onOpenDocs }: ChatRoomViewProps)
 
       {/* Bottom utility actions */}
       <div className="p-4 border-t border-[#262b35] space-y-2">
-        <button
-          type="button"
-          onClick={onOpenDocs}
-          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-lg text-xs text-[#a1a9b8] hover:text-[#eceff4] hover:bg-[#1c2028] transition-colors"
-        >
-          <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
-          README və Supabase SQL
-        </button>
-
         {isAdmin && !confirmDestroy && (
           <button
             type="button"

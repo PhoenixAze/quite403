@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Clock, ShieldAlert } from 'lucide-react';
 import type { PendingSession } from '../types';
 import { fetchJoinRequestStatus, subscribeToRoom } from '../lib/chatBackend';
+import { isExpired } from '../lib/ttl';
 import { formatRoomId } from '../lib/validation';
 
 interface WaitingRoomViewProps {
@@ -10,18 +11,54 @@ interface WaitingRoomViewProps {
   onCancel: () => void;
 }
 
+type WaitingState = 'pending' | 'rejected' | 'expired';
+
 export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomViewProps) {
-  const [status, setStatus] = useState<'pending' | 'rejected'>('pending');
+  const [status, setStatus] = useState<WaitingState>(() =>
+    pending.expiresAt && isExpired(pending.expiresAt) ? 'expired' : 'pending'
+  );
+  const resolvedRef = useRef(false);
 
   useEffect(() => {
+    resolvedRef.current = false;
+
+    if (pending.expiresAt && isExpired(pending.expiresAt)) {
+      setStatus('expired');
+      return;
+    }
+
     let active = true;
 
     const handleDecision = (nextStatus: 'pending' | 'approved' | 'rejected') => {
-      if (!active) return;
+      if (!active || resolvedRef.current) return;
       if (nextStatus === 'approved') {
+        resolvedRef.current = true;
         onApproved(pending);
       } else if (nextStatus === 'rejected') {
+        resolvedRef.current = true;
         setStatus('rejected');
+      }
+    };
+
+    const runStatusCheck = async () => {
+      if (!active || resolvedRef.current) return;
+      if (pending.expiresAt && isExpired(pending.expiresAt)) {
+        resolvedRef.current = true;
+        setStatus('expired');
+        return;
+      }
+      const result = await fetchJoinRequestStatus(
+        pending.server,
+        pending.room.id,
+        pending.requestId,
+        pending.memberToken
+      );
+      if (!active || resolvedRef.current) return;
+      if (result.state === 'ok') {
+        handleDecision(result.request.status);
+      } else if (result.state === 'not_found') {
+        resolvedRef.current = true;
+        setStatus('expired');
       }
     };
 
@@ -31,36 +68,24 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
       { token: pending.memberToken, requestId: pending.requestId },
       {
         onJoinRequestUpdated: (payload) => {
-          if (payload.id === pending.requestId || payload.sessionId === pending.sessionId) {
+          if (payload.id === pending.requestId) {
             handleDecision(payload.status);
           }
         },
         onRoomDestroyed: () => {
-          if (active) setStatus('rejected');
+          if (!active || resolvedRef.current) return;
+          resolvedRef.current = true;
+          setStatus('expired');
         },
       }
     );
 
-    // Lightweight check on mount in case admin approved before SSE connected
-    void fetchJoinRequestStatus(
-      pending.server,
-      pending.room.id,
-      pending.requestId,
-      pending.memberToken
-    ).then((req) => {
-      if (req) handleDecision(req.status);
-    });
+    // Lightweight check on mount in case admin approved/rejected while app was closed
+    void runStatusCheck();
 
-    // Periodic reconciliation fallback if SSE reconnects across proxies
+    // Periodic reconciliation fallback if SSE/Realtime reconnects
     const checkTimer = setInterval(() => {
-      void fetchJoinRequestStatus(
-        pending.server,
-        pending.room.id,
-        pending.requestId,
-        pending.memberToken
-      ).then((req) => {
-        if (req) handleDecision(req.status);
-      });
+      void runStatusCheck();
     }, 4000);
 
     return () => {
@@ -69,6 +94,20 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
       unsubscribe();
     };
   }, [pending, onApproved]);
+
+  const title =
+    status === 'pending'
+      ? 'Admin təsdiqi gözlənilir'
+      : status === 'rejected'
+        ? 'Giriş sorğusu rədd edildi'
+        : 'Sorğu tapılmadı və ya vaxtı bitib';
+
+  const description =
+    status === 'pending'
+      ? 'Qrup şifrəsi cihazınızda uğurla təsdiqləndi. Proqramı bağlasanız belə bu sorğu yadda qalır — admin icazə verdikdən sonra birbaşa söhbətə daxil olacaqsınız.'
+      : status === 'rejected'
+        ? 'Qrup admini bu giriş sorğusuna icazə vermədi. Baş səhifəyə qayıtdıqda sessiya və açar cihazdan silinəcək.'
+        : 'Bu giriş sorğusunun 24 saatlıq vaxtı bitib, ləğv edilib və ya qrup artıq mövcud deyil. Yenidən qoşulmaq üçün baş səhifəyə qayıdın.';
 
   return (
     <div className="min-h-screen bg-[#0f1115] text-[#eceff4] flex flex-col items-center justify-center px-6 py-12">
@@ -80,20 +119,14 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
             <ShieldAlert className="w-6 h-6 text-[#d95a5a] shrink-0" aria-hidden="true" />
           )}
           <div className="space-y-0.5">
-            <h1 className="text-xl font-semibold text-[#eceff4]">
-              {status === 'pending' ? 'Admin təsdiqi gözlənilir' : 'Giriş sorğusu rədd edildi'}
-            </h1>
+            <h1 className="text-xl font-semibold text-[#eceff4]">{title}</h1>
             <p className="text-xs text-[#a1a9b8] font-mono tabular-nums">
               Qrup {formatRoomId(pending.room.id)}
             </p>
           </div>
         </div>
 
-        <p className="text-sm leading-relaxed text-[#a1a9b8]">
-          {status === 'pending'
-            ? 'Qrup şifrəsi cihazınızda uğurla təsdiqləndi. Təhlükəsizlik üçün qrup admini sizin girişinizə icazə verənə qədər bu pəncərədə gözləyin.'
-            : 'Qrup admini bu giriş sorğusuna icazə vermədi və ya qrup silindi. Şifrə açarı yaddaşdan təmizlənə bilər.'}
-        </p>
+        <p className="text-sm leading-relaxed text-[#a1a9b8]">{description}</p>
 
         <dl className="border-t border-b border-[#262b35] py-4 space-y-2.5 text-xs">
           <div className="flex items-center justify-between gap-4">

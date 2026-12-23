@@ -158,7 +158,9 @@ begin
   if p_decision = 'approved' then
     insert into public.members (room_id, session_id, nick, role, token_hash)
     values (p_room_id, v_req.session_id, v_req.nick, 'member', v_req.token_hash)
-    on conflict (room_id, session_id) do update set nick = excluded.nick;
+    on conflict (room_id, session_id) do update
+      set nick = excluded.nick,
+          token_hash = excluded.token_hash;
   end if;
 
   return true;
@@ -228,7 +230,13 @@ begin
   if v_msg.file_id is not null then
     select storage_path into v_storage_path from public.encrypted_files where id = v_msg.file_id;
     if v_storage_path is not null then
-      delete from storage.objects where bucket_id = 'sessiz-files' and name = v_storage_path;
+      begin
+        delete from storage.objects where bucket_id = 'sessiz-files' and name = v_storage_path;
+      exception
+        when others then
+          -- Modern Supabase blocks direct SQL deletes on storage.objects; client removes via Storage API
+          null;
+      end;
     end if;
     delete from public.encrypted_files where id = v_msg.file_id;
   end if;
@@ -255,9 +263,15 @@ begin
     raise exception 'Yalnız qrup admini qrupu silə bilər';
   end if;
 
-  delete from storage.objects
-  where bucket_id = 'sessiz-files'
-    and name in (select storage_path from public.encrypted_files where room_id = p_room_id);
+  begin
+    delete from storage.objects
+    where bucket_id = 'sessiz-files'
+      and name in (select storage_path from public.encrypted_files where room_id = p_room_id);
+  exception
+    when others then
+      -- Modern Supabase blocks direct SQL deletes on storage.objects; client removes via Storage API
+      null;
+  end;
 
   delete from public.rooms where id = p_room_id;
   return true;
@@ -277,13 +291,25 @@ declare
   v_msg_count integer := 0;
   v_file_count integer := 0;
   v_req_count integer := 0;
+  v_paths text[] := array[]::text[];
 begin
+  select coalesce(array_agg(storage_path), array[]::text[])
+    into v_paths
+    from public.encrypted_files
+   where expires_at <= now();
+
   delete from public.messages where expires_at <= now();
   get diagnostics v_msg_count = row_count;
 
-  delete from storage.objects
-  where bucket_id = 'sessiz-files'
-    and name in (select storage_path from public.encrypted_files where expires_at <= now());
+  begin
+    delete from storage.objects
+    where bucket_id = 'sessiz-files'
+      and name = any(v_paths);
+  exception
+    when others then
+      -- Modern Supabase blocks direct SQL deletes on storage.objects; client removes via Storage API
+      null;
+  end;
 
   delete from public.encrypted_files where expires_at <= now();
   get diagnostics v_file_count = row_count;
@@ -294,7 +320,8 @@ begin
   return jsonb_build_object(
     'deleted_messages', v_msg_count,
     'deleted_files', v_file_count,
-    'deleted_requests', v_req_count
+    'deleted_requests', v_req_count,
+    'deleted_storage_paths', to_jsonb(v_paths)
   );
 end;
 $$;
@@ -367,5 +394,15 @@ begin
   ) then
     alter publication supabase_realtime add table public.join_requests;
   end if;
+
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'rooms'
+  ) then
+    alter publication supabase_realtime add table public.rooms;
+  end if;
 end;
 $$;
+
+-- DELETE hadisələrində room_id sütununun da göndərilməsi üçün
+alter table public.messages replica identity full;

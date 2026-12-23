@@ -2,15 +2,11 @@ import React, { useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
-  BookOpen,
-  Clock,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
-  Plus,
   RefreshCw,
-  ShieldCheck,
 } from 'lucide-react';
 import type { PublicRoomRecord, ServerConfig } from '../types';
 import {
@@ -43,6 +39,7 @@ interface EntryViewProps {
     sessionId: string;
     memberToken: string;
     fingerprint: string;
+    expiresAt?: string;
     key: CryptoKey;
   }) => void;
   onRoomCreated: (data: {
@@ -56,15 +53,12 @@ interface EntryViewProps {
     fingerprint: string;
     key: CryptoKey;
   }) => void;
-  onOpenDocs: () => void;
 }
 
-const VAULT_IMAGE = '/src/assets/images/sessiz_privacy_vault_1797960399460.jpg';
-
-export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryViewProps) {
+export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
   const [mode, setMode] = useState<EntryMode>('join-lookup');
 
-  // Join flow state (ONLY Group ID -> Nick + Password -> Admin Approval)
+  // Join flow state (Group ID -> Nick + Password -> Admin Approval)
   const [joinRoomId, setJoinRoomId] = useState('');
   const [foundRoom, setFoundRoom] = useState<PublicRoomRecord | null>(null);
   const [foundServer, setFoundServer] = useState<ServerConfig | null>(null);
@@ -80,16 +74,17 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
   const [createNick, setCreateNick] = useState('');
   const [showCreatePassword, setShowCreatePassword] = useState(false);
 
-  const [imageError, setImageError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const resetToJoinLookup = () => {
-    setMode('join-lookup');
+  const switchMode = (next: EntryMode) => {
+    setMode(next);
     setError(null);
-    setFoundRoom(null);
-    setFoundServer(null);
-    setJoinPassword('');
+    if (next === 'join-lookup') {
+      setFoundRoom(null);
+      setFoundServer(null);
+      setJoinPassword('');
+    }
   };
 
   const handleLookup = async (e: React.FormEvent) => {
@@ -112,7 +107,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
     try {
       const room = await lookupRoom(resolved.config, idCheck.cleaned);
       if (!room) {
-        setError('Bu ID ilə qrup tapılmadı. 10 rəqəmli ID-ni yoxlayın.');
+        setError('Bu ID ilə qrup tapılmadı.');
         return;
       }
       setFoundServer(resolved.config);
@@ -142,9 +137,9 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
 
     setBusy(true);
     try {
-      const derived = await deriveRoomCrypto(joinPassword, foundRoom.salt);
+      const derived = await deriveRoomCrypto(joinPassword, foundRoom.salt, { extractable: true });
       if (derived.passwordVerifier !== foundRoom.passwordVerifier) {
-        setError('Qrup şifrəsi yanlışdır. Yenidən yoxlayın.');
+        setError('Qrup şifrəsi yanlışdır.');
         return;
       }
 
@@ -175,6 +170,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
         sessionId,
         memberToken,
         fingerprint: derived.fingerprint,
+        expiresAt: req.expiresAt,
         key: derived.key,
       });
     } catch (err) {
@@ -217,7 +213,7 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
     setBusy(true);
     try {
       const salt = randomSaltBase64(16);
-      const derived = await deriveRoomCrypto(createPassword, salt);
+      const derived = await deriveRoomCrypto(createPassword, salt, { extractable: true });
       const titlePlain = createTitle.trim() || `Qrup ${formatRoomId(idCheck.cleaned)}`;
       const encryptedTitle = await encryptText(derived.key, titlePlain);
 
@@ -255,435 +251,321 @@ export function EntryView({ onJoinedPending, onRoomCreated, onOpenDocs }: EntryV
     }
   };
 
+  const isJoinTab = mode !== 'create';
+
   return (
-    <div className="min-h-screen bg-[#0f1115] text-[#eceff4] flex flex-col">
-      <header className="w-full border-b border-[#262b35] bg-[#15181e]/90 px-6 lg:px-10 h-16 flex items-center justify-between gap-8 shrink-0">
-        <a
-          href="#top"
-          onClick={(e) => {
-            e.preventDefault();
-            resetToJoinLookup();
-          }}
-          className="text-lg font-semibold tracking-tight text-[#eceff4] whitespace-nowrap shrink-0"
-        >
-          Quite
-        </a>
+    <div className="min-h-screen bg-[#0f1115] text-[#eceff4] flex flex-col items-center justify-center px-5 py-10 relative overflow-hidden">
+      {/* Subtle ambient glow */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,rgba(47,158,143,0.10),transparent_55%)]"
+      />
 
-        <nav className="hidden md:flex items-center gap-6 text-sm text-[#a1a9b8]">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('join-lookup');
-              setError(null);
-            }}
-            className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#eceff4] ${
-              mode.startsWith('join') ? 'text-[#eceff4] underline underline-offset-8 decoration-[#2f9e8f]' : ''
-            }`}
-          >
-            Qrupa qoşul
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('create');
-              setError(null);
-            }}
-            className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#eceff4] ${
-              mode === 'create' ? 'text-[#eceff4] underline underline-offset-8 decoration-[#2f9e8f]' : ''
-            }`}
-          >
-            Qrup yarat
-          </button>
-          <button
-            type="button"
-            onClick={onOpenDocs}
-            className="whitespace-nowrap shrink-0 transition-colors hover:text-[#eceff4]"
-          >
-            README və SQL
-          </button>
-        </nav>
-
-        <button
-          type="button"
-          onClick={onOpenDocs}
-          className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#eceff4] bg-[#1c2028] border border-[#262b35] rounded-lg hover:border-[#343b48] transition-colors whitespace-nowrap shrink-0"
-        >
-          <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
-          Quraşdırma
-        </button>
-      </header>
-
-      <main className="flex-1 w-full max-w-[1280px] mx-auto px-6 lg:px-10 py-10 lg:py-14 grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
-        <section className="lg:col-span-6 flex flex-col justify-between gap-8">
-          <div className="space-y-5">
-            <p className="text-xs text-[#a1a9b8]">
-              Linux masaüstü · E2E Şifrələnmiş · DM yoxdur
-            </p>
-            <h1 className="text-3xl sm:text-4xl lg:text-[2.4rem] font-semibold leading-[1.18] tracking-tight text-[#eceff4] [text-wrap:balance]">
-              Anonim, <span className="whitespace-nowrap">ucdan-uca</span> şifrələnmiş qrup mesajlaşması.
-            </h1>
-            <p className="text-[15px] leading-relaxed text-[#a1a9b8] max-w-[54ch]">
-              Hesab, telefon nömrəsi və ya şəxsi mesaj (DM) anlayışı yoxdur. Qrupa daxil olmaq üçün sadəcə 10 rəqəmli qrup ID-sini, şifrəni bilməli və adminin təsdiqini almalısınız.
-            </p>
+      <div className="relative z-10 w-full max-w-[440px] flex flex-col items-center gap-6">
+        {/* Compact brand mark */}
+        <div className="flex items-center gap-2.5 select-none">
+          <div className="w-9 h-9 rounded-xl bg-[#15181e] border border-[#262b35] flex items-center justify-center shadow-sm">
+            <Lock className="w-4 h-4 text-[#2f9e8f]" aria-hidden="true" />
           </div>
+          <span className="text-2xl font-semibold tracking-tight text-[#eceff4]">Quite</span>
+        </div>
 
-          <div className="relative rounded-xl overflow-hidden border border-[#262b35] bg-[#15181e] aspect-[16/9]">
-            {!imageError ? (
-              <img
-                src={VAULT_IMAGE}
-                alt="Qaranlıq minimalist şifrələmə və məxfilik memarlığı"
-                referrerPolicy="no-referrer"
-                onError={() => setImageError(true)}
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center gap-3 bg-gradient-to-br from-[#15181e] to-[#0f1115] text-[#768092]">
-                <Lock className="w-8 h-8" aria-hidden="true" />
-                <span className="text-xs">AES-256-GCM E2E</span>
-              </div>
-            )}
-            <div className="absolute inset-0 bg-gradient-to-t from-[#0f1115]/85 via-transparent to-transparent" />
-            <div className="absolute bottom-4 left-5 right-5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#eceff4]/90 font-mono tabular-nums">
-              <span>AES-256-GCM</span>
-              <span aria-hidden="true" className="text-[#768092]">·</span>
-              <span>PBKDF2 120k</span>
-              <span aria-hidden="true" className="text-[#768092]">·</span>
-              <span>24 saatlıq silinmə</span>
+        {/* Main entry card */}
+        <main className="w-full rounded-2xl border border-[#262b35] bg-[#15181e]/95 p-6 sm:p-7 shadow-[0_20px_50px_-24px_rgba(0,0,0,0.8)] flex flex-col gap-6">
+          {/* Segmented mode switch */}
+          {mode !== 'join-auth' && (
+            <div
+              role="tablist"
+              aria-label="Giriş rejimi"
+              className="grid grid-cols-2 p-1 rounded-xl bg-[#0f1115] border border-[#262b35]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isJoinTab}
+                onClick={() => switchMode('join-lookup')}
+                className={`h-9 rounded-lg text-sm font-medium transition-colors ${
+                  isJoinTab
+                    ? 'bg-[#1c2028] text-[#eceff4] shadow-sm'
+                    : 'text-[#768092] hover:text-[#a1a9b8]'
+                }`}
+              >
+                Qrupa qoşul
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'create'}
+                onClick={() => switchMode('create')}
+                className={`h-9 rounded-lg text-sm font-medium transition-colors ${
+                  mode === 'create'
+                    ? 'bg-[#1c2028] text-[#eceff4] shadow-sm'
+                    : 'text-[#768092] hover:text-[#a1a9b8]'
+                }`}
+              >
+                Qrup yarat
+              </button>
             </div>
-          </div>
+          )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-2 border-t border-[#262b35]">
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#eceff4]">
-                <Lock className="w-3.5 h-3.5 text-[#2f9e8f]" aria-hidden="true" />
-                <span>E2E Şifrələmə</span>
+          {/* Join step 1: Room ID lookup */}
+          {mode === 'join-lookup' && (
+            <form onSubmit={handleLookup} className="space-y-4">
+              <div className="space-y-1.5">
+                <label htmlFor="join-room-id" className="text-xs font-medium text-[#a1a9b8]">
+                  Qrup ID (10 rəqəm)
+                </label>
+                <input
+                  id="join-room-id"
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  autoFocus
+                  maxLength={14}
+                  value={joinRoomId}
+                  onChange={(e) => setJoinRoomId(e.target.value.replace(/[^\d\s]/g, ''))}
+                  placeholder="482 910 3745"
+                  className="w-full h-12 px-4 rounded-xl bg-[#0f1115] border border-[#262b35] text-lg text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors font-mono tabular-nums tracking-wider"
+                />
               </div>
-              <p className="text-xs leading-relaxed text-[#a1a9b8]">
-                Mesaj və fayllar cihazda şifrələnir; bazada yalnız şifrəli kod qalır.
-              </p>
-            </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#eceff4]">
-                <ShieldCheck className="w-3.5 h-3.5 text-[#2f9e8f]" aria-hidden="true" />
-                <span>Admin Təsdiqi</span>
-              </div>
-              <p className="text-xs leading-relaxed text-[#a1a9b8]">
-                Şifrə doğru olsa belə, admin icazə vermədən qrupa giriş mümkün deyil.
-              </p>
-            </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#eceff4]">
-                <Clock className="w-3.5 h-3.5 text-[#2f9e8f]" aria-hidden="true" />
-                <span>24 Saat Qaydası</span>
-              </div>
-              <p className="text-xs leading-relaxed text-[#a1a9b8]">
-                Bütün mesajlar və fayllar 24 saatdan sonra bazadan tamamilə silinir.
-              </p>
-            </div>
-          </div>
-        </section>
 
-        <section className="lg:col-span-6 flex flex-col justify-center">
-          <div className="w-full rounded-xl border border-[#262b35] bg-[#15181e] p-6 sm:p-8 flex flex-col gap-6">
-            {mode === 'join-lookup' && (
-              <>
+              {error && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 px-3.5 py-2.5 text-xs text-[#f2b3b3]"
+                >
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-xl bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-60 text-[#0b1412] font-semibold text-sm transition-colors whitespace-nowrap"
+              >
+                <span>{busy ? 'Yoxlanılır...' : 'Davam et'}</span>
+                {!busy && <ArrowRight className="w-4 h-4" aria-hidden="true" />}
+              </button>
+            </form>
+          )}
+
+          {/* Join step 2: Nick + Password */}
+          {mode === 'join-auth' && foundRoom && foundServer && (
+            <div className="space-y-5">
+              <div className="flex items-center justify-between gap-4 pb-3 border-b border-[#262b35]">
+                <div className="space-y-0.5">
+                  <p className="text-xs text-[#768092]">Qrup ID</p>
+                  <p className="text-base font-mono tabular-nums text-[#eceff4] tracking-wider">
+                    {formatRoomId(foundRoom.id)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => switchMode('join-lookup')}
+                  className="inline-flex items-center gap-1.5 text-xs text-[#a1a9b8] hover:text-[#eceff4] transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                  Geri
+                </button>
+              </div>
+
+              <form onSubmit={handleJoinSubmit} className="space-y-4">
                 <div className="space-y-1.5">
-                  <h2 className="text-xl font-semibold text-[#eceff4]">Söhbətə qoşul</h2>
-                  <p className="text-sm text-[#a1a9b8]">
-                    Qoşulmaq üçün qrupun 10 rəqəmli ID-sini daxil edin.
-                  </p>
+                  <label htmlFor="join-nick" className="text-xs font-medium text-[#a1a9b8]">
+                    Nick
+                  </label>
+                  <input
+                    id="join-nick"
+                    type="text"
+                    required
+                    autoFocus
+                    minLength={2}
+                    maxLength={24}
+                    value={joinNick}
+                    onChange={(e) => setJoinNick(e.target.value)}
+                    placeholder="Nick daxil edin"
+                    className="w-full h-11 px-3.5 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors"
+                  />
                 </div>
 
-                <form onSubmit={handleLookup} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label htmlFor="join-room-id" className="text-xs font-medium text-[#eceff4]">
-                      Qrup ID (10 rəqəm)
-                    </label>
+                <div className="space-y-1.5">
+                  <label htmlFor="join-password" className="text-xs font-medium text-[#a1a9b8]">
+                    Qrup şifrəsi
+                  </label>
+                  <div className="relative">
                     <input
-                      id="join-room-id"
-                      type="text"
-                      inputMode="numeric"
+                      id="join-password"
+                      type={showJoinPassword ? 'text' : 'password'}
                       required
-                      maxLength={12}
-                      value={joinRoomId}
-                      onChange={(e) => setJoinRoomId(e.target.value.replace(/[^\d\s]/g, ''))}
-                      placeholder="482 910 3745"
-                      className="w-full h-12 px-4 rounded-lg bg-[#0f1115] border border-[#262b35] text-lg text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors font-mono tabular-nums tracking-wider"
+                      value={joinPassword}
+                      onChange={(e) => setJoinPassword(e.target.value)}
+                      placeholder="Şifrəni daxil edin"
+                      className="w-full h-11 pl-3.5 pr-11 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors"
                     />
-                  </div>
-
-                  {error && (
-                    <div
-                      role="alert"
-                      className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 px-3.5 py-2.5 text-xs text-[#f2b3b3]"
+                    <button
+                      type="button"
+                      onClick={() => setShowJoinPassword((v) => !v)}
+                      aria-label={showJoinPassword ? 'Şifrəni gizlət' : 'Şifrəni göstər'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-[#768092] hover:text-[#eceff4]"
                     >
-                      {error}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-60 text-[#0b1412] font-semibold text-sm transition-colors whitespace-nowrap"
-                  >
-                    <span>{busy ? 'Qrup yoxlanılır...' : 'Qrupu yoxla və davam et'}</span>
-                    {!busy && <ArrowRight className="w-4 h-4" aria-hidden="true" />}
-                  </button>
-                </form>
-
-                <div className="pt-5 border-t border-[#262b35] flex flex-col gap-3">
-                  <p className="text-xs text-[#a1a9b8]">
-                    Mövcud qrupun yoxdursa, öz anonim və şifrəli qrupunu yarat:
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('create');
-                      setError(null);
-                    }}
-                    className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg bg-[#1c2028] border border-[#262b35] hover:border-[#343b48] text-sm font-medium text-[#eceff4] transition-colors whitespace-nowrap"
-                  >
-                    <Plus className="w-4 h-4 text-[#2f9e8f]" aria-hidden="true" />
-                    Öz söhbətini yarat
-                  </button>
-                </div>
-              </>
-            )}
-
-            {mode === 'join-auth' && foundRoom && foundServer && (
-              <>
-                <div className="flex items-start justify-between gap-4">
-                  <div className="space-y-1">
-                    <h2 className="text-xl font-semibold text-[#eceff4]">Qrup tapıldı</h2>
-                    <p className="text-xs text-[#a1a9b8] font-mono tabular-nums">
-                      ID: {formatRoomId(foundRoom.id)}
-                    </p>
+                      {showJoinPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={resetToJoinLookup}
-                    className="inline-flex items-center gap-1.5 text-xs text-[#a1a9b8] hover:text-[#eceff4] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                    Geri
-                  </button>
                 </div>
 
-                <form onSubmit={handleJoinSubmit} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label htmlFor="join-nick" className="text-xs font-medium text-[#eceff4]">
-                      Nick (girişdən əvvəl mütləqdir)
-                    </label>
-                    <input
-                      id="join-nick"
-                      type="text"
-                      required
-                      minLength={2}
-                      maxLength={24}
-                      value={joinNick}
-                      onChange={(e) => setJoinNick(e.target.value)}
-                      placeholder="məs: qonaq_baku"
-                      className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label htmlFor="join-password" className="text-xs font-medium text-[#eceff4]">
-                      Qrup şifrəsi
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="join-password"
-                        type={showJoinPassword ? 'text' : 'password'}
-                        required
-                        value={joinPassword}
-                        onChange={(e) => setJoinPassword(e.target.value)}
-                        placeholder="Adminin verdiyi şifrəni daxil edin"
-                        className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowJoinPassword((v) => !v)}
-                        aria-label={showJoinPassword ? 'Şifrəni gizlət' : 'Şifrəni göstər'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-[#a1a9b8] hover:text-[#eceff4]"
-                      >
-                        {showJoinPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                    <p className="text-xs text-[#768092]">
-                      Şifrə yalnız cihazınızda yoxlanılır və serverə heç vaxt göndərilmir.
-                    </p>
-                  </div>
-
-                  {error && (
-                    <div
-                      role="alert"
-                      className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 px-3.5 py-2.5 text-xs text-[#f2b3b3]"
-                    >
-                      {error}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-60 text-[#0b1412] font-semibold text-sm transition-colors whitespace-nowrap"
+                {error && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 px-3.5 py-2.5 text-xs text-[#f2b3b3]"
                   >
-                    <KeyRound className="w-4 h-4" aria-hidden="true" />
-                    <span>{busy ? 'Yoxlanılır...' : 'Admin təsdiqi üçün sorğu göndər'}</span>
-                  </button>
-                </form>
-              </>
-            )}
-
-            {mode === 'create' && (
-              <>
-                <div className="flex items-start justify-between gap-4">
-                  <div className="space-y-1">
-                    <h2 className="text-xl font-semibold text-[#eceff4]">Yeni şifrəli qrup yarat</h2>
-                    <p className="text-xs text-[#a1a9b8]">
-                      10 rəqəmli ID və şifrə təyin edib dostlarınızla paylaşın.
-                    </p>
+                    {error}
                   </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-xl bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-60 text-[#0b1412] font-semibold text-sm transition-colors whitespace-nowrap"
+                >
+                  <KeyRound className="w-4 h-4" aria-hidden="true" />
+                  <span>{busy ? 'Göndərilir...' : 'Sorğu göndər'}</span>
+                </button>
+              </form>
+            </div>
+          )}
+
+          {/* Create new group */}
+          {mode === 'create' && (
+            <form onSubmit={handleCreateSubmit} className="space-y-4">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="create-room-id" className="text-xs font-medium text-[#a1a9b8]">
+                    Qrup ID (10 rəqəm)
+                  </label>
                   <button
                     type="button"
-                    onClick={resetToJoinLookup}
-                    className="inline-flex items-center gap-1.5 text-xs text-[#a1a9b8] hover:text-[#eceff4] transition-colors whitespace-nowrap shrink-0"
+                    onClick={() => setCreateRoomId(generateRoomId())}
+                    aria-label="Yeni 10 rəqəmli ID yarat"
+                    className="inline-flex items-center gap-1 text-xs text-[#2f9e8f] hover:text-[#38b2a2] transition-colors"
                   >
-                    <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                    Qoşulmaya qayıt
+                    <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                    Yenilə
                   </button>
                 </div>
+                <input
+                  id="create-room-id"
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  maxLength={14}
+                  value={createRoomId}
+                  onChange={(e) => setCreateRoomId(e.target.value.replace(/[^\d\s]/g, ''))}
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] font-mono tabular-nums tracking-wider focus:border-[#2f9e8f] focus:outline-none transition-colors"
+                />
+              </div>
 
-                <form onSubmit={handleCreateSubmit} className="space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <label htmlFor="create-room-id" className="text-xs font-medium text-[#eceff4]">
-                          10 rəqəmli Qrup ID
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => setCreateRoomId(generateRoomId())}
-                          aria-label="Yeni 10 rəqəmli ID yarat"
-                          className="inline-flex items-center gap-1 text-xs text-[#2f9e8f] hover:text-[#38b2a2]"
-                        >
-                          <RefreshCw className="w-3 h-3" aria-hidden="true" />
-                          Yenilə
-                        </button>
-                      </div>
-                      <input
-                        id="create-room-id"
-                        type="text"
-                        inputMode="numeric"
-                        required
-                        maxLength={12}
-                        value={createRoomId}
-                        onChange={(e) => setCreateRoomId(e.target.value.replace(/[^\d\s]/g, ''))}
-                        className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] font-mono tabular-nums tracking-wider focus:border-[#2f9e8f] focus:outline-none"
-                      />
-                    </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="space-y-1.5">
+                  <label htmlFor="create-nick" className="text-xs font-medium text-[#a1a9b8]">
+                    Nick
+                  </label>
+                  <input
+                    id="create-nick"
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={24}
+                    value={createNick}
+                    onChange={(e) => setCreateNick(e.target.value)}
+                    placeholder="Admin nick"
+                    className="w-full h-11 px-3.5 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors"
+                  />
+                </div>
 
-                    <div className="space-y-1.5">
-                      <label htmlFor="create-nick" className="text-xs font-medium text-[#eceff4]">
-                        Admin Nick
-                      </label>
-                      <input
-                        id="create-nick"
-                        type="text"
-                        required
-                        minLength={2}
-                        maxLength={24}
-                        value={createNick}
-                        onChange={(e) => setCreateNick(e.target.value)}
-                        placeholder="məs: admin_tux"
-                        className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none"
-                      />
-                    </div>
-                  </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="create-title" className="text-xs font-medium text-[#a1a9b8]">
+                    Qrup adı
+                  </label>
+                  <input
+                    id="create-title"
+                    type="text"
+                    maxLength={40}
+                    value={createTitle}
+                    onChange={(e) => setCreateTitle(e.target.value)}
+                    placeholder="İstəyə bağlı"
+                    className="w-full h-11 px-3.5 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors"
+                  />
+                </div>
+              </div>
 
-                  <div className="space-y-1.5">
-                    <label htmlFor="create-title" className="text-xs font-medium text-[#eceff4]">
-                      Qrup adı (istəyə bağlı, şifrəli saxlanılır)
-                    </label>
-                    <input
-                      id="create-title"
-                      type="text"
-                      maxLength={40}
-                      value={createTitle}
-                      onChange={(e) => setCreateTitle(e.target.value)}
-                      placeholder="məs: Dostlar"
-                      className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="space-y-1.5">
-                      <label htmlFor="create-password" className="text-xs font-medium text-[#eceff4]">
-                        Qrup şifrəsi (E2E açar)
-                      </label>
-                      <div className="relative">
-                        <input
-                          id="create-password"
-                          type={showCreatePassword ? 'text' : 'password'}
-                          required
-                          minLength={6}
-                          value={createPassword}
-                          onChange={(e) => setCreatePassword(e.target.value)}
-                          placeholder="Ən azı 6 simvol"
-                          className="w-full h-11 pl-3.5 pr-10 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowCreatePassword((v) => !v)}
-                          aria-label={showCreatePassword ? 'Şifrəni gizlət' : 'Şifrəni göstər'}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-[#a1a9b8] hover:text-[#eceff4]"
-                        >
-                          {showCreatePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label htmlFor="create-password-confirm" className="text-xs font-medium text-[#eceff4]">
-                        Şifrənin təkrarı
-                      </label>
-                      <input
-                        id="create-password-confirm"
-                        type={showCreatePassword ? 'text' : 'password'}
-                        required
-                        minLength={6}
-                        value={createPasswordConfirm}
-                        onChange={(e) => setCreatePasswordConfirm(e.target.value)}
-                        placeholder="Şifrəni təsdiqləyin"
-                        className="w-full h-11 px-3.5 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  {error && (
-                    <div
-                      role="alert"
-                      className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 px-3.5 py-2.5 text-xs text-[#f2b3b3]"
-                    >
-                      {error}
-                    </div>
-                  )}
-
+              <div className="space-y-1.5">
+                <label htmlFor="create-password" className="text-xs font-medium text-[#a1a9b8]">
+                  Şifrə
+                </label>
+                <div className="relative">
+                  <input
+                    id="create-password"
+                    type={showCreatePassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={createPassword}
+                    onChange={(e) => setCreatePassword(e.target.value)}
+                    placeholder="Ən azı 6 simvol"
+                    className="w-full h-11 pl-3.5 pr-10 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors"
+                  />
                   <button
-                    type="submit"
-                    disabled={busy}
-                    className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-60 text-[#0b1412] font-semibold text-sm transition-colors whitespace-nowrap"
+                    type="button"
+                    onClick={() => setShowCreatePassword((v) => !v)}
+                    aria-label={showCreatePassword ? 'Şifrəni gizlət' : 'Şifrəni göstər'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-[#768092] hover:text-[#eceff4]"
                   >
-                    <Lock className="w-4 h-4" aria-hidden="true" />
-                    <span>{busy ? 'Qrup yaradılır...' : 'Qrupu yarat və daxil ol'}</span>
+                    {showCreatePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
-                </form>
-              </>
-            )}
-          </div>
-        </section>
-      </main>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="create-password-confirm" className="text-xs font-medium text-[#a1a9b8]">
+                  Şifrənin təkrarı
+                </label>
+                <input
+                  id="create-password-confirm"
+                  type={showCreatePassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  value={createPasswordConfirm}
+                  onChange={(e) => setCreatePasswordConfirm(e.target.value)}
+                  placeholder="Şifrəni təsdiqləyin"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors"
+                />
+              </div>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 px-3.5 py-2.5 text-xs text-[#f2b3b3]"
+                >
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-xl bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-60 text-[#0b1412] font-semibold text-sm transition-colors whitespace-nowrap"
+              >
+                <Lock className="w-4 h-4" aria-hidden="true" />
+                <span>{busy ? 'Yaradılır...' : 'Qrup yarat'}</span>
+              </button>
+            </form>
+          )}
+        </main>
+
+        {/* Minimal subtle technical line */}
+        <p className="text-[11px] font-mono tracking-wide text-[#5c6577] select-none">
+          AES-256-GCM · E2E · 24s
+        </p>
+      </div>
     </div>
   );
 }
