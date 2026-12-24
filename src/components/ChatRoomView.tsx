@@ -119,7 +119,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         return {
           id: record.id,
           senderSessionId: record.senderSessionId,
-          senderNick: parsed.senderNick || 'Anonim',
+          senderNick: parsed.senderNick || 'Anonymous',
           messageType: record.messageType,
           text: parsed.text ?? '',
           fileId: record.fileId,
@@ -131,9 +131,9 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         return {
           id: record.id,
           senderSessionId: record.senderSessionId,
-          senderNick: 'Bilinməyən',
+          senderNick: 'Unknown',
           messageType: record.messageType,
-          text: 'Bu mesaj şifrədən açıla bilmədi (açar uyğunsuzluğu).',
+          text: 'This message could not be decrypted (key mismatch).',
           fileId: record.fileId,
           createdAt: record.createdAt,
           expiresAt: record.expiresAt,
@@ -185,7 +185,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         const existingRoom = await lookupRoom(session.server, session.roomId);
         if (!active) return;
         if (!existingRoom) {
-          onExit('Bu qrup artıq mövcud deyil və ya silinib.');
+          onExit('This group no longer exists or has been deleted.');
           return;
         }
 
@@ -196,7 +196,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         if (!active) return;
 
         if (!initialMembers.some((m) => m.sessionId === session.sessionId)) {
-          onExit('Siz artıq bu qrupun üzvü deyilsiniz. Şifrə açarı silindi.');
+          onExit('You are no longer a member of this group. Encryption key cleared.');
           return;
         }
 
@@ -217,7 +217,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         }
       } catch (err) {
         if (active) {
-          showNotice('error', err instanceof Error ? err.message : 'Qrup məlumatları yüklənmədi.');
+          showNotice('error', err instanceof Error ? err.message : 'Failed to load group data.');
         }
       } finally {
         if (active && showLoader) setLoading(false);
@@ -275,7 +275,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
             if (prev.some((r) => r.id === req.id)) return prev;
             return [...prev, req];
           });
-          showNotice('info', `${req.nick} qrupa qoşulmaq üçün icazə gözləyir.`);
+          showNotice('info', `${req.nick} is waiting for approval to join.`);
         },
         onJoinRequestUpdated: ({ id, status }) => {
           if (!active || !isAdmin) return;
@@ -293,14 +293,14 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         onMemberRemoved: (sessionId) => {
           if (!active) return;
           if (sessionId === session.sessionId) {
-            onExit('Admin sizi qrupdan çıxardı. Şifrə açarı silindi.');
+            onExit('The admin removed you from this group. Encryption key cleared.');
             return;
           }
           setMembers((prev) => prev.filter((m) => m.sessionId !== sessionId));
         },
         onRoomDestroyed: () => {
           if (!active) return;
-          onExit('Bu qrup admin tərəfindən tam silindi.');
+          onExit('This group was permanently deleted by the admin.');
         },
       }
     );
@@ -323,7 +323,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
       setCopiedId(true);
       window.setTimeout(() => setCopiedId(false), 1800);
     } else {
-      showNotice('error', 'Kopyalamağa sistem icazə vermədi.');
+      showNotice('error', 'Could not copy to clipboard.');
     }
   };
 
@@ -332,7 +332,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
     const text = draft.trim();
     if (!text || sending) return;
     if (text.length > MAX_MESSAGE_LENGTH) {
-      showNotice('error', `Mesaj maksimum ${MAX_MESSAGE_LENGTH} simvol ola bilər.`);
+      showNotice('error', `Messages can be at most ${MAX_MESSAGE_LENGTH} characters.`);
       return;
     }
 
@@ -370,7 +370,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         ];
       });
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Mesaj göndərilmədi.');
+      showNotice('error', err instanceof Error ? err.message : 'Failed to send message.');
     } finally {
       setSending(false);
     }
@@ -382,11 +382,11 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
     if (!file) return;
 
     if (file.size <= 0) {
-      showNotice('error', 'Boş fayl göndərmək olmaz.');
+      showNotice('error', 'Cannot send an empty file.');
       return;
     }
     if (file.size > maxFileBytes) {
-      showNotice('error', `Fayl limiti aşır (maksimum ${formatBytes(maxFileBytes)}).`);
+      showNotice('error', `File exceeds the size limit (max ${formatBytes(maxFileBytes)}).`);
       return;
     }
 
@@ -441,9 +441,9 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
           },
         ];
       });
-      showNotice('info', 'Fayl cihazda şifrələnib göndərildi (24 saatdan sonra silinəcək).');
+      showNotice('info', 'File encrypted on device and sent (auto-deletes after 24 hours).');
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Fayl yüklənmədi.');
+      showNotice('error', err instanceof Error ? err.message : 'Failed to upload file.');
     } finally {
       setUploadingFile(false);
     }
@@ -462,7 +462,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
       const plainBytes = await decryptBytes(session.key, encFile.encryptedData, encFile.iv);
       const metaJson = await decryptText(session.key, encFile.metaCiphertext, encFile.metaIv);
       const meta = JSON.parse(metaJson) as { name: string; mimeType: string };
-      const safeName = sanitizeFileName(meta.name || msg.fileMeta?.name || 'fayl');
+      const safeName = sanitizeFileName(meta.name || msg.fileMeta?.name || 'file');
       const mimeType = meta.mimeType || msg.fileMeta?.mimeType || 'application/octet-stream';
 
       const blob = new Blob([plainBytes], { type: mimeType });
@@ -486,7 +486,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
       }
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Fayl şifrədən açıla bilmədi.');
+      showNotice('error', err instanceof Error ? err.message : 'Failed to decrypt file.');
     } finally {
       setDownloadingFileId(null);
     }
@@ -500,11 +500,11 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
       showNotice(
         'info',
         decision === 'approved'
-          ? `${req.nick} qrupa qəbul edildi.`
-          : `${req.nick} sorğusu rədd edildi.`
+          ? `${req.nick} was approved to join.`
+          : `${req.nick}'s request was rejected.`
       );
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Qərar icra olunmadı.');
+      showNotice('error', err instanceof Error ? err.message : 'Failed to apply decision.');
     }
   };
 
@@ -513,9 +513,9 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
     try {
       await removeMember(session.server, session.roomId, member.sessionId, session.adminToken);
       setMembers((prev) => prev.filter((m) => m.sessionId !== member.sessionId));
-      showNotice('info', `${member.nick} qrupdan çıxarıldı.`);
+      showNotice('info', `${member.nick} was removed from the group.`);
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Üzv çıxarılmadı.');
+      showNotice('error', err instanceof Error ? err.message : 'Failed to remove member.');
     }
   };
 
@@ -530,7 +530,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
       revokePreviewUrl(msgId);
       setMessages((prev) => prev.filter((m) => m.id !== msgId));
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Mesaj silinmədi.');
+      showNotice('error', err instanceof Error ? err.message : 'Failed to delete message.');
     }
   };
 
@@ -545,11 +545,11 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
       showNotice(
         'info',
         total > 0
-          ? `Vaxtı bitmiş ${result.deletedMessages} mesaj və ${result.deletedFiles} fayl silindi.`
-          : 'Vaxtı bitmiş mesaj və ya fayl tapılmadı.'
+          ? `Deleted ${result.deletedMessages} expired message(s) and ${result.deletedFiles} expired file(s).`
+          : 'No expired messages or files found.'
       );
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Təmizləmə xətası.');
+      showNotice('error', err instanceof Error ? err.message : 'Cleanup error.');
     }
   };
 
@@ -557,9 +557,9 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
     if (!session.adminToken) return;
     try {
       await destroyRoom(session.server, session.roomId, session.adminToken);
-      onExit('Qrup və bütün şifrəli məlumatlar tam silindi.');
+      onExit('Group and all encrypted data have been permanently deleted.');
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Qrup silinmədi.');
+      showNotice('error', err instanceof Error ? err.message : 'Failed to delete group.');
     }
   };
 
@@ -569,68 +569,65 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
   );
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-[#15181e] text-[#eceff4]">
+    <div className="flex flex-col h-full bg-[#111114] text-[#ededef]">
       {/* Room header */}
-      <div className="px-5 py-4 border-b border-[#262b35] space-y-2.5">
+      <div className="px-5 py-4 border-b border-[#232329] space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-sm font-semibold text-[#eceff4] truncate">{session.roomTitle}</span>
+          <span className="text-sm font-semibold text-[#ededef] truncate">{session.roomTitle}</span>
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
-            aria-label="Yan paneli bağla"
-            className="lg:hidden p-1.5 rounded-md text-[#a1a9b8] hover:text-[#eceff4]"
+            aria-label="Close sidebar"
+            className="lg:hidden p-1.5 rounded-md text-[#9a9aa4] hover:text-[#ededef]"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex items-center justify-between gap-2 rounded-lg bg-[#0f1115] border border-[#262b35] px-3 py-2">
+        <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="min-w-0">
-            <p className="text-[11px] text-[#768092]">Qrup ID</p>
-            <p className="text-sm font-mono tabular-nums text-[#eceff4] tracking-wider">
+            <p className="text-[11px] text-[#6c6c76]">Group ID</p>
+            <p className="text-sm font-mono tabular-nums text-[#ededef] tracking-wider">
               {formatRoomId(session.roomId)}
             </p>
           </div>
           <button
             type="button"
             onClick={handleCopyRoomId}
-            aria-label="10 rəqəmli qrup ID-ni kopyala"
-            className="p-2 rounded-md text-[#a1a9b8] hover:text-[#eceff4] hover:bg-[#1c2028] transition-colors shrink-0"
+            aria-label="Copy 10-digit group ID"
+            className="p-2 rounded-md text-[#9a9aa4] hover:text-[#ededef] hover:bg-[#1a1a20] transition-colors shrink-0"
           >
-            {copiedId ? <Check className="w-4 h-4 text-[#2f9e8f]" /> : <Copy className="w-4 h-4" />}
+            {copiedId ? <Check className="w-4 h-4 text-[#3ea374]" /> : <Copy className="w-4 h-4" />}
           </button>
         </div>
 
-        <div className="flex items-center justify-between text-xs text-[#a1a9b8] pt-0.5">
-          <span>E2E izi</span>
-          <span className="font-mono tabular-nums text-[#d4dae4]">{session.fingerprint}</span>
+        <div className="flex items-center justify-between text-[11px] text-[#6c6c76] pt-2 border-t border-[#1e1e24]">
+          <span>Fingerprint</span>
+          <span className="font-mono tabular-nums text-[#9a9aa4]">{session.fingerprint}</span>
         </div>
       </div>
 
       {/* Scrollable admin requests & members */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-6">
+      <div className="flex-1 overflow-y-auto px-4 py-5 space-y-6">
         {/* Pending Join Requests (Admin only) */}
         {isAdmin && (
-          <section className="space-y-2.5" aria-label="Gözləyən giriş sorğuları">
+          <section className="space-y-2.5" aria-label="Pending join requests">
             <div className="flex items-center justify-between px-1">
-              <h2 className="text-xs font-semibold text-[#eceff4]">Gözləyən sorğular</h2>
-              <span className="text-xs font-mono tabular-nums text-[#d98a2b]">
+              <h2 className="text-xs font-medium text-[#9a9aa4]">Pending requests</h2>
+              <span className="text-xs font-mono tabular-nums text-[#d2943a]">
                 {pendingRequests.length}
               </span>
             </div>
 
             {pendingRequests.length === 0 ? (
-              <p className="px-1 text-xs text-[#768092]">Hazırda icazə gözləyən yoxdur.</p>
+              <p className="px-1 text-xs text-[#6c6c76]">No pending requests right now.</p>
             ) : (
-              <div className="space-y-2">
+              <div className="divide-y divide-[#232329] border-t border-b border-[#232329]">
                 {pendingRequests.map((req) => (
-                  <div
-                    key={req.id}
-                    className="rounded-lg border border-[#d98a2b]/35 bg-[#0f1115] p-3 space-y-2.5"
-                  >
+                  <div key={req.id} className="py-3 px-1 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-[#eceff4] truncate">{req.nick}</span>
-                      <span className="text-[11px] font-mono tabular-nums text-[#768092]">
+                      <span className="text-sm font-medium text-[#ededef] truncate">{req.nick}</span>
+                      <span className="text-[11px] font-mono tabular-nums text-[#6c6c76]">
                         {formatClockTime(req.createdAt)}
                       </span>
                     </div>
@@ -638,20 +635,20 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
                       <button
                         type="button"
                         onClick={() => handleDecision(req, 'approved')}
-                        aria-label={`${req.nick} üçün icazə ver`}
-                        className="h-8 inline-flex items-center justify-center gap-1 rounded-md bg-[#2f9e8f] hover:bg-[#38b2a2] text-[#0b1412] text-xs font-semibold transition-colors whitespace-nowrap"
+                        aria-label={`Approve ${req.nick}`}
+                        className="h-8 inline-flex items-center justify-center gap-1 rounded-md bg-[#ededef] hover:bg-white text-[#0c0c0e] text-xs font-semibold transition-colors whitespace-nowrap"
                       >
                         <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                        İcazə ver
+                        Approve
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDecision(req, 'rejected')}
-                        aria-label={`${req.nick} sorğusunu rədd et`}
-                        className="h-8 inline-flex items-center justify-center gap-1 rounded-md bg-[#1c2028] border border-[#262b35] hover:border-[#d95a5a] hover:text-[#f2b3b3] text-xs text-[#a1a9b8] transition-colors whitespace-nowrap"
+                        aria-label={`Reject ${req.nick}'s request`}
+                        className="h-8 inline-flex items-center justify-center gap-1 rounded-md bg-[#17171b] border border-[#2a2a32] hover:border-[#d85c5c] hover:text-[#f0b4b4] text-xs text-[#9a9aa4] transition-colors whitespace-nowrap"
                       >
                         <UserX className="w-3.5 h-3.5" aria-hidden="true" />
-                        Rədd et
+                        Reject
                       </button>
                     </div>
                   </div>
@@ -662,34 +659,35 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         )}
 
         {/* Active members */}
-        <section className="space-y-2.5" aria-label="Qrup üzvləri">
+        <section className="space-y-2" aria-label="Group members">
           <div className="flex items-center justify-between px-1">
-            <h2 className="text-xs font-semibold text-[#eceff4]">Üzvlər</h2>
-            <span className="text-xs font-mono tabular-nums text-[#a1a9b8]">{members.length}</span>
+            <h2 className="text-xs font-medium text-[#9a9aa4]">Members</h2>
+            <span className="text-xs font-mono tabular-nums text-[#6c6c76]">{members.length}</span>
           </div>
-          <ul className="space-y-1">
+          <ul className="space-y-0.5">
             {members.map((member) => {
               const isSelf = member.sessionId === session.sessionId;
               return (
                 <li
                   key={member.sessionId}
-                  className="flex items-center justify-between gap-2 px-2 py-2 rounded-lg hover:bg-[#1c2028] transition-colors"
+                  className="flex items-center justify-between gap-2 px-1.5 py-2 rounded-md hover:bg-[#17171b] transition-colors"
                 >
                   <div className="min-w-0 flex items-center gap-2">
-                    {member.role === 'admin' ? (
-                      <Shield className="w-3.5 h-3.5 text-[#2f9e8f] shrink-0" aria-hidden="true" />
-                    ) : (
-                      <Lock className="w-3 h-3 text-[#768092] shrink-0" aria-hidden="true" />
+                    <span className="text-sm text-[#ededef] truncate">{member.nick}</span>
+                    {member.role === 'admin' && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-[#9a9aa4] shrink-0">
+                        <Shield className="w-3 h-3 text-[#6c6c76]" aria-hidden="true" />
+                        admin
+                      </span>
                     )}
-                    <span className="text-sm text-[#eceff4] truncate">{member.nick}</span>
-                    {isSelf && <span className="text-[11px] text-[#768092] shrink-0">(siz)</span>}
+                    {isSelf && <span className="text-[11px] text-[#6c6c76] shrink-0">you</span>}
                   </div>
                   {isAdmin && member.role !== 'admin' && (
                     <button
                       type="button"
                       onClick={() => handleKick(member)}
-                      aria-label={`${member.nick} üzvünü qrupdan çıxar`}
-                      className="p-1.5 rounded-md text-[#768092] hover:text-[#d95a5a] transition-colors shrink-0"
+                      aria-label={`Remove ${member.nick} from group`}
+                      className="p-1.5 rounded-md text-[#6c6c76] hover:text-[#d85c5c] transition-colors shrink-0"
                     >
                       <UserMinus className="w-3.5 h-3.5" />
                     </button>
@@ -702,35 +700,35 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
       </div>
 
       {/* Bottom utility actions */}
-      <div className="p-4 border-t border-[#262b35] space-y-2">
+      <div className="p-4 border-t border-[#232329] space-y-2">
         {isAdmin && !confirmDestroy && (
           <button
             type="button"
             onClick={() => setConfirmDestroy(true)}
-            className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-lg text-xs text-[#d95a5a] hover:bg-[#d95a5a]/10 transition-colors"
+            className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md text-xs text-[#d85c5c] hover:bg-[#d85c5c]/10 transition-colors"
           >
             <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-            Qrupu tam sil
+            Delete group permanently
           </button>
         )}
 
         {isAdmin && confirmDestroy && (
-          <div className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 p-2.5 space-y-2">
-            <p className="text-[11px] text-[#f2b3b3]">Bütün mesaj və fayllar həmişəlik silinəcək.</p>
+          <div className="rounded-md border border-[#d85c5c]/40 bg-[#d85c5c]/10 p-2.5 space-y-2">
+            <p className="text-[11px] text-[#f0b4b4]">All messages and files will be permanently deleted.</p>
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
                 onClick={handleDestroyRoom}
-                className="h-8 rounded-md bg-[#d95a5a] hover:bg-[#e56868] text-white text-xs font-medium"
+                className="h-8 rounded-md bg-[#d85c5c] hover:bg-[#e16b6b] text-white text-xs font-medium"
               >
-                Təsdiqlə
+                Confirm
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmDestroy(false)}
-                className="h-8 rounded-md bg-[#1c2028] text-[#eceff4] text-xs"
+                className="h-8 rounded-md bg-[#17171b] text-[#ededef] text-xs"
               >
-                İmtina
+                Cancel
               </button>
             </div>
           </div>
@@ -739,56 +737,52 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         <button
           type="button"
           onClick={() => onExit()}
-          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-lg border border-[#262b35] bg-[#1c2028] hover:border-[#343b48] text-xs font-medium text-[#eceff4] transition-colors"
+          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md border border-[#2a2a32] bg-[#17171b] hover:border-[#3a3a45] text-xs font-medium text-[#ededef] transition-colors"
         >
           <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-          Çıx və açarı sil
+          Exit and clear key
         </button>
       </div>
     </div>
   );
 
   return (
-    <div className="h-dvh bg-[#0f1115] text-[#eceff4] flex overflow-hidden">
+    <div className="h-dvh bg-[#0c0c0e] text-[#ededef] flex overflow-hidden">
       {/* Desktop sidebar */}
-      <aside className="hidden lg:block w-[292px] border-r border-[#262b35] shrink-0 h-full">
+      <aside className="hidden lg:block w-[272px] border-r border-[#232329] shrink-0 h-full">
         {sidebarContent}
       </aside>
 
       {/* Mobile sidebar drawer */}
       {sidebarOpen && (
         <div className="fixed inset-0 z-40 lg:hidden flex">
-          <div className="w-[280px] max-w-[85vw] h-full border-r border-[#262b35] shrink-0">
+          <div className="w-[272px] max-w-[85vw] h-full border-r border-[#232329] shrink-0">
             {sidebarContent}
           </div>
-          <div className="flex-1 bg-black/60" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
+          <div className="flex-1 bg-black/70" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
         </div>
       )}
 
       {/* Main chat column */}
       <div className="flex-1 flex flex-col min-w-0 h-full">
         {/* Top bar */}
-        <header className="h-16 px-4 sm:px-6 border-b border-[#262b35] bg-[#15181e]/95 flex items-center justify-between gap-4 shrink-0">
+        <header className="h-14 px-4 sm:px-6 border-b border-[#232329] bg-[#0c0c0e] flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
-              aria-label="Yan paneli aç"
-              className="lg:hidden p-2 -ml-1 rounded-lg text-[#a1a9b8] hover:text-[#eceff4] hover:bg-[#1c2028]"
+              aria-label="Open sidebar"
+              className="lg:hidden p-2 -ml-1 rounded-md text-[#9a9aa4] hover:text-[#ededef] hover:bg-[#17171b]"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="min-w-0">
-              <h1 className="text-sm sm:text-base font-semibold text-[#eceff4] truncate">
+            <div className="flex items-baseline gap-2.5 min-w-0">
+              <h1 className="text-sm sm:text-[15px] font-semibold text-[#ededef] truncate">
                 {session.roomTitle}
               </h1>
-              <p className="text-xs text-[#a1a9b8] truncate">
-                <span>{members.length} üzv</span>
-                <span aria-hidden="true"> · </span>
-                <span>E2E AES-256-GCM</span>
-                <span aria-hidden="true"> · </span>
-                <span>24s avtomatik silinmə</span>
-              </p>
+              <span className="hidden sm:inline text-xs text-[#6c6c76] truncate whitespace-nowrap">
+                {members.length} {members.length === 1 ? 'member' : 'members'} · 24h auto-delete
+              </span>
             </div>
           </div>
 
@@ -797,18 +791,18 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                className="lg:hidden h-9 px-3 rounded-lg bg-[#d98a2b]/20 text-[#f3b96e] text-xs font-medium whitespace-nowrap tabular-nums"
+                className="lg:hidden h-8 px-2.5 rounded-md bg-[#d2943a]/15 text-[#e6b364] text-xs font-medium whitespace-nowrap tabular-nums"
               >
-                {pendingRequests.length} sorğu
+                {pendingRequests.length} {pendingRequests.length === 1 ? 'request' : 'requests'}
               </button>
             )}
             <button
               type="button"
               onClick={handleManualPurge}
-              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#262b35] bg-[#1c2028] hover:border-[#343b48] text-xs text-[#a1a9b8] hover:text-[#eceff4] transition-colors whitespace-nowrap shrink-0"
+              className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md border border-[#232329] hover:border-[#3a3a45] text-xs text-[#9a9aa4] hover:text-[#ededef] transition-colors whitespace-nowrap shrink-0"
             >
               <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Vaxtı bitənləri sil</span>
+              <span className="hidden sm:inline">Purge expired</span>
             </button>
           </div>
         </header>
@@ -817,156 +811,163 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
         {notice && (
           <div
             role={notice.kind === 'error' ? 'alert' : 'status'}
-            className={`px-4 sm:px-6 py-2 text-xs border-b border-[#262b35] flex items-center justify-between gap-4 shrink-0 ${
+            className={`px-4 sm:px-6 py-2 text-xs border-b border-[#232329] flex items-center justify-between gap-4 shrink-0 ${
               notice.kind === 'error'
-                ? 'bg-[#d95a5a]/10 text-[#f2b3b3]'
-                : 'bg-[#2f9e8f]/10 text-[#a5e0d7]'
+                ? 'bg-[#d85c5c]/10 text-[#f0b4b4]'
+                : 'bg-[#17171b] text-[#ededef]'
             }`}
           >
             <span>{notice.text}</span>
             <button
               type="button"
               onClick={() => setNotice(null)}
-              aria-label="Bildirişi bağla"
-              className="p-0.5 hover:opacity-80"
+              aria-label="Close notification"
+              className="p-0.5 text-[#9a9aa4] hover:text-[#ededef]"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
 
-        {/* Message stream */}
-        <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-3" aria-label="Şifrəli mesaj axını">
+        {/* Flat timeline message stream */}
+        <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-4" aria-label="Encrypted message stream">
           {loading ? (
-            <div className="space-y-4 max-w-2xl">
-              <div className="h-12 w-2/3 rounded-lg bg-[#15181e] border border-[#262b35]" />
-              <div className="h-12 w-1/2 rounded-lg bg-[#15181e] border border-[#262b35]" />
+            <div className="space-y-4 max-w-2xl py-2">
+              <div className="space-y-2">
+                <div className="h-3 w-28 rounded bg-[#17171b]" />
+                <div className="h-4 w-2/3 rounded bg-[#17171b]" />
+              </div>
+              <div className="space-y-2">
+                <div className="h-3 w-24 rounded bg-[#17171b]" />
+                <div className="h-4 w-1/2 rounded bg-[#17171b]" />
+              </div>
             </div>
           ) : visibleMessages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center gap-3 py-16">
-              <Lock className="w-7 h-7 text-[#768092]" aria-hidden="true" />
-              <div className="space-y-1 max-w-sm">
-                <p className="text-sm font-medium text-[#eceff4]">Hələ şifrəli mesaj yoxdur</p>
-                <p className="text-xs leading-relaxed text-[#a1a9b8]">
-                  Qrup ID-ni (<span className="font-mono text-[#eceff4] tabular-nums">{formatRoomId(session.roomId)}</span>) və şifrəni paylaşın. Göndərilən hər mesaj və fayl 24 saatdan sonra bazadan tamamilə silinəcək.
+              <Lock className="w-5 h-5 text-[#6c6c76]" aria-hidden="true" />
+              <div className="space-y-1.5 max-w-sm">
+                <p className="text-sm font-medium text-[#ededef]">No messages yet</p>
+                <p className="text-xs leading-relaxed text-[#9a9aa4]">
+                  Share the Group ID (<span className="font-mono text-[#ededef] tabular-nums">{formatRoomId(session.roomId)}</span>) and password. Every message and file sent here is automatically deleted after 24 hours.
                 </p>
               </div>
             </div>
           ) : (
-            visibleMessages.map((msg) => {
-              const isOwn = msg.senderSessionId === session.sessionId;
-              const expiring = isExpiringSoon(msg.expiresAt, nowMs);
-              const canDelete = isOwn || isAdmin;
-              const previewUrl = previewUrls[msg.id];
+            <div className="divide-y divide-[#1a1a1f] max-w-3xl">
+              {visibleMessages.map((msg) => {
+                const isOwn = msg.senderSessionId === session.sessionId;
+                const expiring = isExpiringSoon(msg.expiresAt, nowMs);
+                const canDelete = isOwn || isAdmin;
+                const previewUrl = previewUrls[msg.id];
 
-              return (
-                <article
-                  key={msg.id}
-                  data-testid="chat-message"
-                  className={`group max-w-[820px] rounded-xl border px-4 py-3 space-y-1.5 ${
-                    isOwn
-                      ? 'bg-[#172122] border-[#2f9e8f]/35 ml-auto'
-                      : 'bg-[#15181e] border-[#262b35] mr-auto'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-4 text-xs">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className={`font-semibold truncate ${isOwn ? 'text-[#5fd0be]' : 'text-[#eceff4]'}`}>
-                        {msg.senderNick}
-                      </span>
-                      <span aria-hidden="true" className="text-[#768092]">·</span>
-                      <time className="font-mono tabular-nums text-[#768092]">
-                        {formatClockTime(msg.createdAt)}
-                      </time>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span
-                        className={`font-mono tabular-nums text-[11px] ${
-                          expiring ? 'text-[#d98a2b]' : 'text-[#768092]'
-                        }`}
-                        title="24 saatlıq silinməyə qalan vaxt"
-                      >
-                        {formatRemainingTtl(msg.expiresAt, nowMs)}
-                      </span>
-                      {canDelete && (
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteMessage(msg.id)}
-                          aria-label="Mesajı indi sil"
-                          className="p-1 rounded text-[#768092] opacity-55 hover:opacity-100 hover:text-[#d95a5a] transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {msg.messageType === 'text' ? (
-                    <p
-                      className={`text-sm leading-relaxed whitespace-pre-wrap break-words ${
-                        msg.decryptFailed ? 'text-[#d98a2b] italic' : 'text-[#eceff4]'
-                      }`}
-                    >
-                      {msg.text}
-                    </p>
-                  ) : (
-                    <div className="space-y-2.5 pt-1">
-                      <div className="flex items-center justify-between gap-4 rounded-lg bg-[#0f1115] border border-[#262b35] px-3 py-2.5">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <FileText className="w-4 h-4 text-[#2f9e8f] shrink-0" aria-hidden="true" />
-                          <div className="min-w-0">
-                            <p className="text-xs font-medium text-[#eceff4] truncate">
-                              {msg.fileMeta?.name ?? msg.text}
-                            </p>
-                            <p className="text-[11px] text-[#768092] font-mono tabular-nums">
-                              Şifrəli fayl
-                              {msg.fileMeta ? ` · ${formatBytes(msg.fileMeta.size)}` : ''}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={downloadingFileId === msg.id}
-                          onClick={() => handleDownloadFile(msg)}
-                          className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md bg-[#1c2028] border border-[#262b35] hover:border-[#2f9e8f] text-xs text-[#eceff4] transition-colors shrink-0 whitespace-nowrap"
-                        >
-                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                          {downloadingFileId === msg.id ? 'Açılır...' : 'Endir'}
-                        </button>
+                return (
+                  <article
+                    key={msg.id}
+                    data-testid="chat-message"
+                    className={`group py-3.5 px-3 -mx-3 rounded-md space-y-1 transition-colors ${
+                      isOwn ? 'bg-[#121216]' : 'hover:bg-[#101013]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-4 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className={`font-semibold truncate ${isOwn ? 'text-[#ededef]' : 'text-[#c9c9d1]'}`}>
+                          {msg.senderNick}
+                        </span>
+                        {isOwn && <span className="text-[11px] text-[#6c6c76] shrink-0">you</span>}
+                        <span aria-hidden="true" className="text-[#4a4a54]">·</span>
+                        <time className="font-mono tabular-nums text-[11px] text-[#6c6c76]">
+                          {formatClockTime(msg.createdAt)}
+                        </time>
                       </div>
-                      {previewUrl && (
-                        <img
-                          src={previewUrl}
-                          alt={msg.fileMeta?.name ?? 'Şifrədən açılmış şəkil'}
-                          className="max-h-64 rounded-lg border border-[#262b35] object-contain"
-                        />
-                      )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`font-mono tabular-nums text-[11px] ${
+                            expiring ? 'text-[#d2943a]' : 'text-[#6c6c76]'
+                          }`}
+                          title="Time remaining until 24-hour auto-deletion"
+                        >
+                          {formatRemainingTtl(msg.expiresAt, nowMs)}
+                        </span>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMessage(msg.id)}
+                            aria-label="Delete message now"
+                            className="p-1 rounded text-[#6c6c76] opacity-50 group-hover:opacity-100 hover:text-[#d85c5c] transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  )}
-                </article>
-              );
-            })
+
+                    {msg.messageType === 'text' ? (
+                      <p
+                        className={`text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                          msg.decryptFailed ? 'text-[#d2943a] italic' : 'text-[#e2e2e6]'
+                        }`}
+                      >
+                        {msg.text}
+                      </p>
+                    ) : (
+                      <div className="space-y-2.5 pt-1">
+                        <div className="inline-flex max-w-md w-full items-center justify-between gap-4 rounded-md bg-[#17171b] px-3.5 py-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <FileText className="w-4 h-4 text-[#9a9aa4] shrink-0" aria-hidden="true" />
+                            <div className="min-w-0">
+                              <p className="text-xs font-medium text-[#ededef] truncate">
+                                {msg.fileMeta?.name ?? msg.text}
+                              </p>
+                              <p className="text-[11px] text-[#6c6c76] font-mono tabular-nums">
+                                Encrypted file
+                                {msg.fileMeta ? ` · ${formatBytes(msg.fileMeta.size)}` : ''}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={downloadingFileId === msg.id}
+                            onClick={() => handleDownloadFile(msg)}
+                            className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md border border-[#2a2a32] bg-[#0c0c0e] hover:border-[#4a4a56] text-xs text-[#ededef] transition-colors shrink-0 whitespace-nowrap"
+                          >
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                            {downloadingFileId === msg.id ? 'Decrypting...' : 'Download'}
+                          </button>
+                        </div>
+                        {previewUrl && (
+                          <img
+                            src={previewUrl}
+                            alt={msg.fileMeta?.name ?? 'Decrypted image'}
+                            className="max-h-64 rounded-md border border-[#232329] object-contain"
+                          />
+                        )}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
           )}
           <div ref={bottomRef} />
         </main>
 
         {/* Composer */}
-        <footer className="border-t border-[#262b35] bg-[#15181e] px-4 sm:px-6 py-3 shrink-0">
-          <form onSubmit={handleSend} className="flex items-center gap-2.5">
+        <footer className="border-t border-[#232329] bg-[#0c0c0e] px-4 sm:px-6 py-3 shrink-0">
+          <form onSubmit={handleSend} className="flex items-center gap-2.5 max-w-3xl">
             <input
               ref={fileInputRef}
               type="file"
               onChange={handleFileChange}
               className="hidden"
-              aria-label="Şifrəli fayl seç"
+              aria-label="Choose encrypted file"
             />
             <button
               type="button"
               disabled={uploadingFile}
               onClick={() => fileInputRef.current?.click()}
-              aria-label="Fayl əlavə et (şifrəli göndəriləcək)"
-              title={`Fayl əlavə et (maks ${formatBytes(maxFileBytes)})`}
-              className="h-11 w-11 inline-flex items-center justify-center rounded-lg border border-[#262b35] bg-[#0f1115] text-[#a1a9b8] hover:text-[#eceff4] hover:border-[#343b48] disabled:opacity-50 transition-colors shrink-0"
+              aria-label="Attach file (will be sent encrypted)"
+              title={`Attach file (max ${formatBytes(maxFileBytes)})`}
+              className="h-10 w-10 inline-flex items-center justify-center rounded-md border border-[#26262e] bg-[#111114] text-[#9a9aa4] hover:text-[#ededef] hover:border-[#3a3a45] disabled:opacity-50 transition-colors shrink-0"
             >
               <Paperclip className="w-4 h-4" />
             </button>
@@ -978,21 +979,21 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
               onChange={(e) => setDraft(e.target.value)}
               placeholder={
                 uploadingFile
-                  ? 'Fayl şifrələnib yüklənir...'
-                  : 'Şifrəli mesaj yaz...'
+                  ? 'Encrypting and uploading file...'
+                  : 'Write an encrypted message...'
               }
-              aria-label="Şifrəli mesaj mətni"
-              className="flex-1 h-11 px-4 rounded-lg bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#768092] focus:border-[#2f9e8f] focus:outline-none transition-colors min-w-0"
+              aria-label="Encrypted message text"
+              className="flex-1 h-10 px-3.5 rounded-md bg-[#111114] border border-[#26262e] text-sm text-[#ededef] placeholder:text-[#6c6c76] focus:border-[#6c6c76] focus:outline-none transition-colors min-w-0"
             />
 
             <button
               type="submit"
               disabled={sending || !draft.trim()}
-              aria-label="Mesajı göndər"
-              className="h-11 px-4 inline-flex items-center justify-center gap-2 rounded-lg bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-45 text-[#0b1412] font-semibold text-sm transition-colors shrink-0 whitespace-nowrap"
+              aria-label="Send message"
+              className="h-10 px-4 inline-flex items-center justify-center gap-2 rounded-md bg-[#ededef] hover:bg-white disabled:opacity-40 text-[#0c0c0e] font-semibold text-sm transition-colors shrink-0 whitespace-nowrap"
             >
               <Send className="w-4 h-4" aria-hidden="true" />
-              <span className="hidden sm:inline">Göndər</span>
+              <span className="hidden sm:inline">Send</span>
             </button>
           </form>
         </footer>

@@ -1,8 +1,8 @@
 [package]
 name = "quite"
 version = "1.0.0"
-description = "Anonim, ucdan-uca şifrələnmiş (E2E) qrup mesajlaşma proqramı"
-authors = ["PhoenixAze"]
+description = "Anonymous, end-to-end encrypted (E2E) group messaging app"
+authors = ["Quite"]
 edition = "2021"
 
 [lib]

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# İstifadə: bash linux/build-packages.sh 1.0.0
-# Çıxış:
+# Usage: bash linux/build-packages.sh 1.0.0
+# Output:
 #   release-out/quite_<VERSION>_all.deb        (Kali / Ubuntu / Debian)
 #   release-out/quite-<VERSION>-1.noarch.rpm   (Fedora / RHEL)
 
 RAW_VERSION="${1:-1.0.0}"
 VERSION="${RAW_VERSION#v}"
-# Debian/RPM versiya qaydaları üçün yalnız təmiz simvollar saxla
+# Keep only clean version characters for Debian/RPM packaging rules
 if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
-  echo "XƏTA: Yanlış versiya formatı: '$RAW_VERSION' (məs: 1.0.0)"
+  echo "ERROR: Invalid version format: '$RAW_VERSION' (e.g. 1.0.0)"
   exit 1
 fi
 
@@ -21,14 +21,14 @@ WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 if [ ! -f "$DIST_DIR/index.html" ]; then
-  echo "XƏTA: dist/index.html tapılmadı. Əvvəlcə 'npm run build' işlədin."
+  echo "ERROR: dist/index.html not found. Run 'npm run build' first."
   exit 1
 fi
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
-# Ortaq fayl ağacı (həm .deb, həm .rpm üçün)
+# Shared directory tree for both .deb and .rpm packages
 populate_tree() {
   local dest="$1"
   mkdir -p \
@@ -55,7 +55,7 @@ EOF
 [Desktop Entry]
 Name=Quite
 GenericName=Encrypted Group Messenger
-Comment=Anonim, ucdan-uca şifrələnmiş (E2E) qrup mesajlaşması
+Comment=Anonymous, end-to-end encrypted (E2E) group messaging
 Exec=/usr/bin/quite
 Icon=quite
 Terminal=false
@@ -87,9 +87,9 @@ Architecture: all
 Installed-Size: ${INSTALLED_SIZE}
 Depends: python3, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, ca-certificates
 Maintainer: Quite <noreply@github.com>
-Description: Quite — Anonim E2E Qrup Mesajlaşması
- Ucdan-uca şifrələnmiş, 24 saatdan sonra avtomatik silinən qrup mesajlaşması.
- Lokal server açmır; birbaşa yerli GTK3/WebKit2 pəncərəsində açılır.
+Description: Quite — Anonymous E2E Group Messaging
+ End-to-end encrypted group messaging with 24-hour auto-deletion.
+ Opens directly in a native GTK3/WebKit2 window without starting a local server.
 EOF
 
   cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
@@ -118,9 +118,9 @@ EOF
 
   DEB_FILE="$OUT_DIR/quite_${VERSION}_all.deb"
   dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_FILE"
-  echo "==> Yaradıldı: $DEB_FILE"
+  echo "==> Created: $DEB_FILE"
 else
-  echo "XƏTA: dpkg-deb tapılmadı (.deb yaradıla bilmədi)."
+  echo "ERROR: dpkg-deb not found (.deb could not be built)."
   exit 1
 fi
 
@@ -141,15 +141,15 @@ if command -v rpmbuild >/dev/null 2>&1; then
 Name:           quite
 Version:        ${VERSION}
 Release:        1
-Summary:        Anonim E2E qrup mesajlasmasi
+Summary:        Anonymous E2E group messaging
 License:        Proprietary
 BuildArch:      noarch
 AutoReqProv:    no
 Requires:       python3, python3-gobject, gtk3, webkit2gtk4.1, ca-certificates
 
 %description
-Ucdan-uca şifrələnmiş, 24 saatdan sonra avtomatik silinən qrup mesajlaşması.
-Lokal server açmır; birbaşa yerli GTK3/WebKit2 pəncərəsində açılır.
+End-to-end encrypted group messaging with 24-hour auto-deletion.
+Opens directly in a native GTK3/WebKit2 window without starting a local server.
 
 %install
 rm -rf %{buildroot}
@@ -181,9 +181,9 @@ EOF
 
   rpmbuild --define "_topdir $RPM_TOP" -bb "$RPM_TOP/SPECS/quite.spec"
   cp "$RPM_TOP/RPMS/noarch/quite-${VERSION}-1.noarch.rpm" "$OUT_DIR/"
-  echo "==> Yaradıldı: $OUT_DIR/quite-${VERSION}-1.noarch.rpm"
+  echo "==> Created: $OUT_DIR/quite-${VERSION}-1.noarch.rpm"
 else
-  echo "XƏTA: rpmbuild tapılmadı (Ubuntu-da: sudo apt-get install -y rpm)."
+  echo "ERROR: rpmbuild not found (on Ubuntu: sudo apt-get install -y rpm)."
   exit 1
 fi
 

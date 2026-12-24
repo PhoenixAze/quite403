@@ -1,25 +1,25 @@
 -- ============================================================================
--- Quite — Möhkəmləndirilmiş Anonim E2E Qrup Mesajlaşma Sxemi (Supabase)
+-- Quite — Hardened Anonymous E2E Group Messaging Schema (Supabase)
 -- ============================================================================
--- Yeni və ya mövcud Supabase layihəsində SQL Editor bölməsinə yapışdırıb RUN edin.
--- Bu skript idempotentdir (təkrar icra olunsa da xəta vermir).
+-- Paste into the SQL Editor in a new or existing Supabase project and click RUN.
+-- This script is idempotent (safe to run multiple times without errors).
 --
--- Təhlükəsizlik modeli:
---   1. Bütün cədvəllərə birbaşa anon/authenticated SELECT, INSERT, UPDATE, DELETE
---      icazəsi bağlıdır (default-deny RLS).
---   2. Hər bir əməliyyat yalnız doğrulama aparan SECURITY DEFINER RPC funksiyaları
---      üzərindən icra olunur (admin_token_hash / token_hash heç vaxt client-ə qaytarılmır).
---   3. Qrupa qoşulma sorğusu zamanı password_verifier serverdə yoxlanılır;
---      lookup password_verifier/başlıq qaytarmır və ardıcıl 5 səhv cəhddən
---      (qrup üzrə 20) sonra 15 dəqiqəlik müvəqqəti bloklama tətbiq edilir.
---   4. Mesaj göndərərkən sender_session_id client-dən yox, təsdiqlənmiş member
---      qeydindən götürülür (kimlik saxtakarlığı mümkün deyil).
---   5. Qrup başına mesaj, fayl və gözləyən sorğu sayına limitlər qoyulub.
---   6. Mesaj və fayllar 24 saatdan sonra avtomatik silinir.
+-- Security model:
+--   1. Direct anon/authenticated SELECT, INSERT, UPDATE, and DELETE permissions
+--      on all tables are revoked (default-deny RLS).
+--   2. All operations go exclusively through SECURITY DEFINER RPC functions that
+--      verify tokens (admin_token_hash / token_hash are never returned to clients).
+--   3. Join requests verify password_verifier on the server; room lookup never
+--      exposes password_verifier or the encrypted title, and 5 consecutive wrong
+--      attempts (20 per group) trigger a 15-minute temporary lockout.
+--   4. When sending messages, sender_session_id is derived from the verified member
+--      row rather than client input (prevents spoofing).
+--   5. Per-group limits apply to messages, files, and pending join requests.
+--   6. Messages and files are automatically deleted after 24 hours.
 
 create extension if not exists pgcrypto with schema extensions;
 
--- 1. Qruplar (DM yoxdur — yalnız 10 rəqəmli ID ilə anonim qruplar)
+-- 1. Groups (no DMs — anonymous groups identified by a 10-digit ID)
 create table if not exists public.rooms (
   id text primary key check (id ~ '^\d{10}$'),
   title_ciphertext text not null check (char_length(title_ciphertext) between 1 and 4096),
@@ -31,7 +31,7 @@ create table if not exists public.rooms (
   created_at timestamptz not null default now()
 );
 
--- 2. Təsdiqlənmiş üzvlər
+-- 2. Approved members
 create table if not exists public.members (
   room_id text not null references public.rooms(id) on delete cascade,
   session_id text not null check (char_length(session_id) between 8 and 80),
@@ -42,7 +42,7 @@ create table if not exists public.members (
   primary key (room_id, session_id)
 );
 
--- 3. Giriş sorğuları (admin təsdiqi gözləyənlər)
+-- 3. Join requests (pending admin approval)
 create table if not exists public.join_requests (
   id uuid primary key default gen_random_uuid(),
   room_id text not null references public.rooms(id) on delete cascade,
@@ -54,7 +54,7 @@ create table if not exists public.join_requests (
   expires_at timestamptz not null default (now() + interval '24 hours')
 );
 
--- 4. Şifrələnmiş fayllar metadata (faylın özü özəl Storage bucket-də şifrəli saxlanılır)
+-- 4. Encrypted file metadata (actual encrypted blobs live in private Storage bucket)
 create table if not exists public.encrypted_files (
   id uuid primary key default gen_random_uuid(),
   room_id text not null references public.rooms(id) on delete cascade,
@@ -67,7 +67,7 @@ create table if not exists public.encrypted_files (
   expires_at timestamptz not null default (now() + interval '24 hours')
 );
 
--- 5. Şifrələnmiş mesajlar (server heç vaxt açıq mətn görmür)
+-- 5. Encrypted messages (server never sees plaintext)
 create table if not exists public.messages (
   id uuid primary key default gen_random_uuid(),
   room_id text not null references public.rooms(id) on delete cascade,
@@ -85,7 +85,7 @@ create index if not exists idx_files_room_expires on public.encrypted_files (roo
 create index if not exists idx_join_requests_room_status on public.join_requests (room_id, status);
 create index if not exists idx_members_room_token on public.members (room_id, token_hash);
 
--- 6. Səhv şifrə cəhdləri və müvəqqəti bloklama (brute-force qorunması)
+-- 6. Failed password attempts and temporary lockout (brute-force protection)
 create table if not exists public.join_attempts (
   room_id text not null references public.rooms(id) on delete cascade,
   scope_key text not null check (char_length(scope_key) between 1 and 80),
@@ -96,7 +96,7 @@ create table if not exists public.join_attempts (
 );
 
 -- ============================================================================
--- Birbaşa cədvəl icazələrini TAM BAĞLA (yalnız RPC funksiyaları ilə giriş)
+-- LOCK DOWN direct table access (RPC functions only)
 -- ============================================================================
 alter table public.rooms enable row level security;
 alter table public.members enable row level security;
@@ -112,7 +112,7 @@ revoke all on table public.encrypted_files from public, anon, authenticated;
 revoke all on table public.messages from public, anon, authenticated;
 revoke all on table public.join_attempts from public, anon, authenticated;
 
--- Köhnə açıq RLS siyasətlərini təmizlə (default-deny qalsın)
+-- Drop any legacy open RLS policies (keep default-deny)
 drop policy if exists "rooms_read" on public.rooms;
 drop policy if exists "rooms_insert" on public.rooms;
 drop policy if exists "rooms_delete_rpc" on public.rooms;
@@ -133,7 +133,7 @@ drop policy if exists "files_insert_active" on public.encrypted_files;
 grant usage on schema public to anon, authenticated;
 
 -- ============================================================================
--- Daxili köməkçi funksiyalar (client-ə execute verilmir)
+-- Internal helper functions (not executable by clients)
 -- ============================================================================
 create or replace function public._sessiz_sha256_hex(p_value text)
 returns text
@@ -177,10 +177,10 @@ $$;
 revoke all on function public._sessiz_member_session(text, text) from public, anon, authenticated;
 
 -- ============================================================================
--- İctimai / Token-Doğrulamalı RPC Funksiyaları
+-- Public / Token-Verified RPC Functions
 -- ============================================================================
 
--- 1. Qrup axtarışı (offline brute-force qarşısını almaq üçün password_verifier və title qaytarılmır)
+-- 1. Room lookup (omits password_verifier and title to prevent offline brute-force)
 create or replace function public.sessiz_lookup_room(p_room_id text)
 returns jsonb
 language plpgsql
@@ -191,7 +191,7 @@ declare
   v_room public.rooms%rowtype;
 begin
   if p_room_id is null or p_room_id !~ '^\d{10}$' then
-    raise exception 'Qrup ID dəqiq 10 rəqəmdən ibarət olmalıdır';
+    raise exception 'Group ID must be exactly 10 digits';
   end if;
 
   select * into v_room from public.rooms where id = p_room_id;
@@ -207,7 +207,7 @@ begin
 end;
 $$;
 
--- 2. Yeni qrup yaratmaq (atomik: qrup + admin üzv birlikdə yaradılır)
+-- 2. Create a new group (atomic: inserts room + admin member together)
 create or replace function public.sessiz_create_room(
   p_id text,
   p_title_ciphertext text,
@@ -229,15 +229,15 @@ declare
   v_room public.rooms%rowtype;
 begin
   if p_id is null or p_id !~ '^\d{10}$' then
-    raise exception 'Qrup ID dəqiq 10 rəqəmdən ibarət olmalıdır';
+    raise exception 'Group ID must be exactly 10 digits';
   end if;
   if char_length(v_nick) < 2 or char_length(v_nick) > 24 then
-    raise exception 'Nick 2-24 simvol arasında olmalıdır';
+    raise exception 'Nickname must be between 2 and 24 characters';
   end if;
   if p_password_verifier !~ '^[0-9a-f]{64}$'
      or p_admin_token_hash !~ '^[0-9a-f]{64}$'
      or p_member_token_hash !~ '^[0-9a-f]{64}$' then
-    raise exception 'Kriptoqrafik hash formatı düzgün deyil';
+    raise exception 'Invalid cryptographic hash format';
   end if;
 
   insert into public.rooms (
@@ -262,8 +262,8 @@ begin
 end;
 $$;
 
--- 3. Qrupa qoşulma sorğusu (brute-force bloklaması + server password_verifier doğrulaması)
--- Qeyd: Səhv şifrə sayğacının geri (rollback) getməməsi üçün RAISE EXCEPTION əvəzinə JSONB qaytarılır.
+-- 3. Submit join request (brute-force lockout + server password_verifier verification)
+-- Note: Returns JSONB instead of RAISE EXCEPTION so failed-attempt counters are not rolled back.
 create or replace function public.sessiz_submit_join_request(
   p_room_id text,
   p_session_id text,
@@ -294,24 +294,24 @@ declare
   v_req public.join_requests%rowtype;
 begin
   if p_room_id is null or p_room_id !~ '^\d{10}$' then
-    return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Qrup ID düzgün deyil.');
+    return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Invalid group ID.');
   end if;
   if char_length(v_nick) < 2 or char_length(v_nick) > 24 then
-    return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Nick 2-24 simvol arasında olmalıdır.');
+    return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Nickname must be between 2 and 24 characters.');
   end if;
   if p_token_hash !~ '^[0-9a-f]{64}$' or p_password_verifier !~ '^[0-9a-f]{64}$' then
-    return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Sorğu məlumatları düzgün deyil.');
+    return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Invalid request data.');
   end if;
 
-  -- Eyni qrup üçün paralel sorğuları növbəyə qoy ki, sayğacdan yan keçmək olmasın
+  -- Serialize concurrent attempts for the same room so lockout counters cannot be bypassed
   select * into v_room from public.rooms where id = p_room_id for update;
   if not found then
-    return jsonb_build_object('ok', false, 'error_code', 'not_found', 'message', 'Qrup tapılmadı.');
+    return jsonb_build_object('ok', false, 'error_code', 'not_found', 'message', 'Group not found.');
   end if;
 
   v_client_scope := 'cli:' || left(public._sessiz_sha256_hex(coalesce(nullif(btrim(p_client_id), ''), 'default')), 24);
 
-  -- Mövcud bloklanmanı yoxla
+  -- Check existing lockouts
   select * into v_client_attempt from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
   if found and v_client_attempt.locked_until is not null and v_client_attempt.locked_until > now() then
     return jsonb_build_object(
@@ -319,7 +319,7 @@ begin
       'error_code', 'locked_out',
       'locked_until', v_client_attempt.locked_until,
       'remaining_attempts', 0,
-      'message', 'Çox sayda səhv şifrə cəhdi. Bu qrupa qoşulma müvəqqəti bloklanıb.'
+      'message', 'Too many wrong password attempts. Joining this group is temporarily locked.'
     );
   end if;
 
@@ -330,11 +330,11 @@ begin
       'error_code', 'locked_out',
       'locked_until', v_global_attempt.locked_until,
       'remaining_attempts', 0,
-      'message', 'Çox sayda səhv cəhd qeydə alındı. Qrup müvəqqəti olaraq qoruma rejiminə keçirilib.'
+      'message', 'Too many failed attempts recorded. This group is temporarily in protection mode.'
     );
   end if;
 
-  -- Səhv şifrə: sayğacları artır və lazımdırsa 15 dəqiqəlik blok tətbiq et
+  -- Wrong password: increment counters and apply 15-minute lockout if threshold reached
   if v_room.password_verifier <> p_password_verifier then
     v_next_client := coalesce(
       case when v_client_attempt.locked_until is not null and v_client_attempt.locked_until <= now() then 0 else v_client_attempt.failed_count end,
@@ -377,7 +377,7 @@ begin
         'error_code', 'locked_out',
         'locked_until', v_lock_until,
         'remaining_attempts', 0,
-        'message', 'Ardıcıl 5 səhv şifrə cəhdi. Bu qrupa qoşulma 15 dəqiqə bloklandı.'
+        'message', '5 consecutive wrong password attempts. Joining this group is locked for 15 minutes.'
       );
     end if;
 
@@ -387,7 +387,7 @@ begin
         'error_code', 'locked_out',
         'locked_until', v_lock_until,
         'remaining_attempts', 0,
-        'message', 'Çox sayda səhv cəhd qeydə alındı. Qrup 15 dəqiqə qoruma rejiminə keçirildi.'
+        'message', 'Too many failed attempts recorded. This group is locked for 15 minutes.'
       );
     end if;
 
@@ -395,11 +395,11 @@ begin
       'ok', false,
       'error_code', 'wrong_password',
       'remaining_attempts', greatest(0, v_max_client_attempts - v_next_client),
-      'message', format('Qrup şifrəsi yanlışdır. Qalan cəhd: %s', greatest(0, v_max_client_attempts - v_next_client))
+      'message', format('Incorrect group password. Remaining attempts: %s', greatest(0, v_max_client_attempts - v_next_client))
     );
   end if;
 
-  -- Düzgün şifrə: bu cihazın səhv cəhd sayğacını sıfırla
+  -- Valid password: reset this client's failed attempt counter
   delete from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
 
   delete from public.join_requests
@@ -410,7 +410,7 @@ begin
   where room_id = p_room_id and status = 'pending' and expires_at > now();
 
   if v_pending_count >= 50 then
-    return jsonb_build_object('ok', false, 'error_code', 'too_many_requests', 'message', 'Bu qrupda hazırda çox sayda gözləyən sorğu var.');
+    return jsonb_build_object('ok', false, 'error_code', 'too_many_requests', 'message', 'This group currently has too many pending requests.');
   end if;
 
   insert into public.join_requests (room_id, session_id, nick, token_hash, status, expires_at)
@@ -439,7 +439,7 @@ begin
 end;
 $$;
 
--- 4. Sorğu sahibi öz sorğusunun statusunu yoxlayır (member_token doğrulaması ilə)
+-- 4. Requester checks the status of their own join request (with member_token verification)
 create or replace function public.sessiz_check_join_request(
   p_room_id text,
   p_request_id uuid,
@@ -480,7 +480,7 @@ begin
 end;
 $$;
 
--- 5. Admin: gözləyən sorğuları siyahıla (token_hash heç vaxt qaytarılmır)
+-- 5. Admin: list pending join requests (never returns token_hash)
 create or replace function public.sessiz_list_pending_requests(
   p_room_id text,
   p_admin_token text
@@ -492,7 +492,7 @@ set search_path = public, extensions
 as $$
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
-    raise exception 'Yalnız qrup admini sorğuları görə bilər';
+    raise exception 'Only the group admin can view pending requests';
   end if;
 
   return coalesce((
@@ -515,7 +515,7 @@ begin
 end;
 $$;
 
--- 6. Admin: sorğunu təsdiqlə və ya rədd et
+-- 6. Admin: approve or reject a join request
 create or replace function public.sessiz_decide_join_request(
   p_room_id text,
   p_request_id uuid,
@@ -532,11 +532,11 @@ declare
   v_member_count integer := 0;
 begin
   if p_decision not in ('approved', 'rejected') then
-    raise exception 'Yanlış qərar parametri';
+    raise exception 'Invalid decision parameter';
   end if;
 
   if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
-    raise exception 'Yalnız qrup admini icazə verə bilər';
+    raise exception 'Only the group admin can approve requests';
   end if;
 
   select * into v_req from public.join_requests where id = p_request_id and room_id = p_room_id;
@@ -549,7 +549,7 @@ begin
   if p_decision = 'approved' then
     select count(*) into v_member_count from public.members where room_id = p_room_id;
     if v_member_count >= 100 then
-      raise exception 'Qrup üzv limiti (100) dolub';
+      raise exception 'Group member limit (100) reached';
     end if;
 
     insert into public.members (room_id, session_id, nick, role, token_hash)
@@ -563,7 +563,7 @@ begin
 end;
 $$;
 
--- 7. Üzvlər siyahısı (yalnız admin və ya təsdiqlənmiş üzv)
+-- 7. List members (admin or approved member only)
 create or replace function public.sessiz_list_members(
   p_room_id text,
   p_token text
@@ -576,7 +576,7 @@ as $$
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_token, ''))
      and public._sessiz_member_session(p_room_id, coalesce(p_token, '')) is null then
-    raise exception 'Giriş icazəniz yoxdur';
+    raise exception 'Access denied';
   end if;
 
   return coalesce((
@@ -594,7 +594,7 @@ begin
 end;
 $$;
 
--- 8. Admin: üzvü qrupdan çıxar
+-- 8. Admin: remove member from group
 create or replace function public.sessiz_remove_member(
   p_room_id text,
   p_session_id text,
@@ -610,10 +610,10 @@ declare
 begin
   select * into v_room from public.rooms where id = p_room_id;
   if not found or not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
-    raise exception 'Yalnız qrup admini üzvü çıxara bilər';
+    raise exception 'Only the group admin can remove members';
   end if;
   if v_room.admin_session_id = p_session_id then
-    raise exception 'Admin özünü çıxara bilməz';
+    raise exception 'Admin cannot remove themselves';
   end if;
 
   delete from public.members where room_id = p_room_id and session_id = p_session_id;
@@ -621,7 +621,7 @@ begin
 end;
 $$;
 
--- 9. Şifrəli mesajları oxumaq (yalnız admin və ya təsdiqlənmiş üzv)
+-- 9. Read encrypted messages (admin or approved member only)
 create or replace function public.sessiz_list_messages(
   p_room_id text,
   p_token text
@@ -634,7 +634,7 @@ as $$
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_token, ''))
      and public._sessiz_member_session(p_room_id, coalesce(p_token, '')) is null then
-    raise exception 'Giriş icazəniz yoxdur';
+    raise exception 'Access denied';
   end if;
 
   return coalesce((
@@ -658,7 +658,7 @@ begin
 end;
 $$;
 
--- 10. Şifrəli mesaj göndərmək (sender_session_id serverdə member_token-dən alınır + limit = 500)
+-- 10. Send encrypted message (sender_session_id derived server-side from member_token + limit = 500)
 create or replace function public.sessiz_send_message(
   p_room_id text,
   p_member_token text,
@@ -678,21 +678,21 @@ declare
 begin
   v_sender_session_id := public._sessiz_member_session(p_room_id, coalesce(p_member_token, ''));
   if v_sender_session_id is null then
-    raise exception 'Mesaj göndərmək üçün admin təsdiqi tələb olunur';
+    raise exception 'Admin approval is required to send messages';
   end if;
 
   if p_message_type not in ('text', 'file') then
-    raise exception 'Mesaj növü düzgün deyil';
+    raise exception 'Invalid message type';
   end if;
 
   if p_file_id is not null and not exists (
     select 1 from public.encrypted_files
     where id = p_file_id and room_id = p_room_id and expires_at > now()
   ) then
-    raise exception 'Bu fayl qrupa aid deyil və ya vaxtı bitib';
+    raise exception 'This file does not belong to the group or has expired';
   end if;
 
-  -- Köhnə vaxtı bitmiş mesajları təmizlə və qrup başına 500 aktiv mesaj limitini qoru
+  -- Clean up expired messages and keep at most 500 active messages per group
   delete from public.messages where room_id = p_room_id and expires_at <= now();
   delete from public.messages
   where id in (
@@ -724,7 +724,7 @@ begin
 end;
 $$;
 
--- 11. Mesajı silmək (yalnız müəllif və ya admin)
+-- 11. Delete message (author or admin only)
 create or replace function public.sessiz_delete_message(
   p_room_id text,
   p_message_id uuid,
@@ -753,7 +753,7 @@ begin
       and session_id = v_msg.sender_session_id
       and token_hash = v_token_hash
   ) then
-    raise exception 'Yalnız öz mesajınızı və ya admin mesajları silə bilərsiniz';
+    raise exception 'You can only delete your own messages unless you are the admin';
   end if;
 
   if v_msg.file_id is not null then
@@ -774,7 +774,7 @@ begin
 end;
 $$;
 
--- 12. Şifrəli fayl metadata qeydiyyatı (yalnız təsdiqlənmiş üzv + limit = 100 fayl/qrup)
+-- 12. Register encrypted file metadata (approved member only + limit = 100 files/group)
 create or replace function public.sessiz_register_file(
   p_room_id text,
   p_member_token text,
@@ -794,13 +794,13 @@ declare
   v_file public.encrypted_files%rowtype;
 begin
   if public._sessiz_member_session(p_room_id, coalesce(p_member_token, '')) is null then
-    raise exception 'Fayl göndərmək üçün admin təsdiqi tələb olunur';
+    raise exception 'Admin approval is required to send files';
   end if;
   if p_storage_path is null or left(p_storage_path, char_length(p_room_id) + 1) <> (p_room_id || '/') then
-    raise exception 'Fayl yolu qrupa uyğun deyil';
+    raise exception 'File path does not match the group';
   end if;
   if p_size_bytes is null or p_size_bytes <= 0 or p_size_bytes > 10485760 then
-    raise exception 'Fayl ölçüsü limiti aşır (maks 10 MB)';
+    raise exception 'File size exceeds the limit (max 10 MB)';
   end if;
 
   select count(*) into v_file_count
@@ -808,7 +808,7 @@ begin
   where room_id = p_room_id and expires_at > now();
 
   if v_file_count >= 100 then
-    raise exception 'Bu qrupda aktiv fayl limiti (100) dolub';
+    raise exception 'Active file limit (100) reached for this group';
   end if;
 
   insert into public.encrypted_files (
@@ -826,7 +826,7 @@ begin
 end;
 $$;
 
--- 13. Şifrəli fayl metadata oxumaq (yalnız admin və ya təsdiqlənmiş üzv)
+-- 13. Read encrypted file metadata (admin or approved member only)
 create or replace function public.sessiz_get_file_meta(
   p_room_id text,
   p_file_id uuid,
@@ -842,7 +842,7 @@ declare
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_token, ''))
      and public._sessiz_member_session(p_room_id, coalesce(p_token, '')) is null then
-    raise exception 'Giriş icazəniz yoxdur';
+    raise exception 'Access denied';
   end if;
 
   select * into v_file
@@ -864,7 +864,7 @@ begin
 end;
 $$;
 
--- 14. Admin: qrupu tam sil
+-- 14. Admin: permanently delete group
 create or replace function public.sessiz_destroy_room(
   p_room_id text,
   p_admin_token text
@@ -876,7 +876,7 @@ set search_path = public, extensions
 as $$
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
-    raise exception 'Yalnız qrup admini qrupu silə bilər';
+    raise exception 'Only the group admin can delete this group';
   end if;
 
   begin
@@ -893,7 +893,7 @@ begin
 end;
 $$;
 
--- 15. 24 saatdan sonra avtomatik təmizləmə (fayl yollarını client-ə sızdırmır)
+-- 15. Auto-purge expired items after 24 hours (does not leak storage paths to clients)
 create or replace function public.sessiz_purge_expired()
 returns jsonb
 language plpgsql
@@ -935,7 +935,7 @@ begin
 end;
 $$;
 
--- İcazələr (yalnız RPC funksiyaları)
+-- Permissions (RPC functions only)
 drop function if exists public.sessiz_submit_join_request(text, text, text, text, text);
 grant execute on function public.sessiz_lookup_room(text) to anon, authenticated;
 grant execute on function public.sessiz_create_room(text, text, text, text, text, text, text, text, text) to anon, authenticated;
@@ -953,7 +953,7 @@ grant execute on function public.sessiz_get_file_meta(text, uuid, text) to anon,
 grant execute on function public.sessiz_destroy_room(text, text) to anon, authenticated;
 grant execute on function public.sessiz_purge_expired() to anon, authenticated;
 
--- pg_cron avtomatik təmizləmə
+-- pg_cron automatic cleanup
 do $$
 begin
   create extension if not exists pg_cron;
@@ -967,12 +967,12 @@ begin
   );
 exception
   when others then
-    raise notice 'pg_cron aktiv edilə bilmədi (%). Dashboard -> Database -> Extensions bölməsindən pg_cron aktiv edib bu bloku yenidən icra edin.', sqlerrm;
+    raise notice 'Could not enable pg_cron (%). Enable pg_cron in Dashboard -> Database -> Extensions and re-run this block.', sqlerrm;
 end;
 $$;
 
 -- ============================================================================
--- Şifrələnmiş Fayllar üçün Storage Bucket (10 MB limit, sabotaj DELETE bağlıdır)
+-- Storage Bucket for Encrypted Files (10 MB limit, DELETE disabled)
 -- ============================================================================
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('sessiz-files', 'sessiz-files', false, 10485760)
@@ -996,5 +996,5 @@ create policy "sessiz_files_select" on storage.objects
     and name ~ '^[0-9]{10}/[0-9a-f]{32,64}\.bin$'
   );
 
--- Anonim istifadəçilərin başqasının faylını silməsinin qarşısını almaq üçün DELETE bağlıdır
+-- DELETE is disabled so anonymous users cannot remove other users' files
 drop policy if exists "sessiz_files_delete" on storage.objects;

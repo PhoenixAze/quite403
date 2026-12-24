@@ -117,26 +117,26 @@ export default function App() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-[#0f1115] text-[#eceff4]">
+    <div className="min-h-screen bg-[#0c0c0e] text-[#ededef]">
       {exitBanner && screen.kind === 'entry' && (
         <div
           role="status"
-          className="fixed bottom-5 right-5 z-40 max-w-sm rounded-lg border border-[#262b35] bg-[#1c2028] px-4 py-3 text-xs text-[#eceff4] flex items-center justify-between gap-4 shadow-lg"
+          className="fixed bottom-5 right-5 z-40 max-w-sm rounded-md border border-[#2a2a32] bg-[#17171b] px-4 py-3 text-xs text-[#ededef] flex items-center justify-between gap-4"
         >
           <span>{exitBanner}</span>
           <button
             type="button"
             onClick={() => setExitBanner(null)}
-            className="text-[#2f9e8f] hover:text-[#38b2a2] whitespace-nowrap"
+            className="text-[#ededef] underline underline-offset-4 hover:text-white whitespace-nowrap shrink-0"
           >
-            Bağla
+            Close
           </button>
         </div>
       )}
 
       {screen.kind === 'restoring' && (
-        <div className="min-h-screen flex items-center justify-center bg-[#0f1115] text-sm text-[#a1a9b8]">
-          Sessiya bərpa olunur...
+        <div className="min-h-screen flex items-center justify-center bg-[#0c0c0e] text-sm text-[#9a9aa4]">
+          Restoring session...
         </div>
       )}
 

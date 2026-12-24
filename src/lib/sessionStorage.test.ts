@@ -50,12 +50,12 @@ test('saveActiveSession and restoreSavedSession round-trip admin session and usa
   installMemoryLocalStorage();
   const salt = randomSaltBase64();
   const derived = await deriveRoomCrypto('test-password-123', salt, { extractable: true });
-  const encrypted = await encryptText(derived.key, 'Salam sessiya!');
+  const encrypted = await encryptText(derived.key, 'Hello session!');
 
   const session: ActiveSession = {
     server,
     roomId: '4829103745',
-    roomTitle: 'Dostlar',
+    roomTitle: 'Friends',
     role: 'admin',
     nick: 'admin_tux',
     sessionId: 'ses_admin_123456',
@@ -73,7 +73,7 @@ test('saveActiveSession and restoreSavedSession round-trip admin session and usa
   assert.equal(restored.kind, 'chat');
   assert.equal(restored.session.roomId, session.roomId);
   assert.equal(restored.session.adminToken, session.adminToken);
-  assert.equal(await decryptText(restored.session.key, encrypted.ciphertext, encrypted.iv), 'Salam sessiya!');
+  assert.equal(await decryptText(restored.session.key, encrypted.ciphertext, encrypted.iv), 'Hello session!');
 
   clearSavedSession();
   assert.equal(await restoreSavedSession(server), null);
@@ -94,9 +94,9 @@ test('savePendingSession and restoreSavedSession preserve waiting request and re
       passwordVerifier: derived.passwordVerifier,
       createdAt: '2026-12-22T12:00:00.000Z',
     },
-    roomTitle: 'Gizli',
+    roomTitle: 'Private',
     requestId: 'req-123',
-    nick: 'qonaq',
+    nick: 'guest',
     sessionId: 'ses_member_123456',
     memberToken: 'member-token-abcdef1234',
     fingerprint: derived.fingerprint,

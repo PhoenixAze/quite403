@@ -15,19 +15,19 @@ export function getRemainingMs(expiresAt: string, nowMs: number = Date.now()): n
 
 export function formatRemainingTtl(expiresAt: string, nowMs: number = Date.now()): string {
   const ms = getRemainingMs(expiresAt, nowMs);
-  if (ms <= 0) return 'silindi';
+  if (ms <= 0) return 'expired';
   const totalSeconds = Math.ceil(ms / 1000);
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
 
   if (hours > 0) {
-    return `${hours}s ${String(minutes).padStart(2, '0')}d`;
+    return `${hours}h ${String(minutes).padStart(2, '0')}m`;
   }
   if (minutes > 0) {
-    return `${minutes}d ${String(seconds).padStart(2, '0')}sn`;
+    return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
   }
-  return `${seconds}sn`;
+  return `${seconds}s`;
 }
 
 export function isExpiringSoon(expiresAt: string, nowMs: number = Date.now()): boolean {

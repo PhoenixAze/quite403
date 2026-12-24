@@ -97,57 +97,66 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
 
   const title =
     status === 'pending'
-      ? 'Admin təsdiqi gözlənilir'
+      ? 'Waiting for admin approval'
       : status === 'rejected'
-        ? 'Giriş sorğusu rədd edildi'
-        : 'Sorğu tapılmadı və ya vaxtı bitib';
+        ? 'Join request rejected'
+        : 'Request not found or expired';
 
   const description =
     status === 'pending'
-      ? 'Qrup şifrəsi cihazınızda uğurla təsdiqləndi. Proqramı bağlasanız belə bu sorğu yadda qalır — admin icazə verdikdən sonra birbaşa söhbətə daxil olacaqsınız.'
+      ? 'The group password was verified on your device. Even if you close the app, this request stays saved — once the admin approves you, you will enter the chat directly.'
       : status === 'rejected'
-        ? 'Qrup admini bu giriş sorğusuna icazə vermədi. Baş səhifəyə qayıtdıqda sessiya və açar cihazdan silinəcək.'
-        : 'Bu giriş sorğusunun 24 saatlıq vaxtı bitib, ləğv edilib və ya qrup artıq mövcud deyil. Yenidən qoşulmaq üçün baş səhifəyə qayıdın.';
+        ? 'The group admin did not approve this join request. Returning to the home screen will clear the session and key from this device.'
+        : 'This join request has expired after 24 hours, was canceled, or the group no longer exists. Return to the home screen to try again.';
 
   return (
-    <div className="min-h-screen bg-[#0f1115] text-[#eceff4] flex flex-col items-center justify-center px-6 py-12">
-      <div className="w-full max-w-md rounded-xl border border-[#262b35] bg-[#15181e] p-8 space-y-6">
-        <div className="flex items-center gap-3">
-          {status === 'pending' ? (
-            <Clock className="w-6 h-6 text-[#d98a2b] shrink-0" aria-hidden="true" />
-          ) : (
-            <ShieldAlert className="w-6 h-6 text-[#d95a5a] shrink-0" aria-hidden="true" />
-          )}
-          <div className="space-y-0.5">
-            <h1 className="text-xl font-semibold text-[#eceff4]">{title}</h1>
-            <p className="text-xs text-[#a1a9b8] font-mono tabular-nums">
-              Qrup {formatRoomId(pending.room.id)}
-            </p>
+    <div className="min-h-screen bg-[#0c0c0e] text-[#ededef] flex flex-col px-6 sm:px-10 py-8">
+      <header className="w-full max-w-[960px] mx-auto">
+        <span className="text-lg font-semibold tracking-tight text-[#ededef] select-none">
+          Quite
+        </span>
+      </header>
+
+      <main className="flex-1 flex items-center justify-center py-12">
+        <div className="w-full max-w-[420px] space-y-8">
+          <div className="space-y-3">
+            <div className="flex items-center gap-2.5">
+              {status === 'pending' ? (
+                <Clock className="w-5 h-5 text-[#d2943a] shrink-0" aria-hidden="true" />
+              ) : (
+                <ShieldAlert className="w-5 h-5 text-[#d85c5c] shrink-0" aria-hidden="true" />
+              )}
+              <p className="text-xs font-medium text-[#9a9aa4] font-mono tabular-nums">
+                Group {formatRoomId(pending.room.id)}
+              </p>
+            </div>
+            <h1 className="text-2xl font-semibold tracking-[-0.02em] text-[#ededef]">
+              {title}
+            </h1>
+            <p className="text-sm leading-relaxed text-[#9a9aa4]">{description}</p>
           </div>
+
+          <dl className="divide-y divide-[#232329] border-t border-b border-[#232329] text-sm">
+            <div className="py-3 flex items-center justify-between gap-4">
+              <dt className="text-[#6c6c76]">Nickname</dt>
+              <dd className="text-[#ededef] font-medium">{pending.nick}</dd>
+            </div>
+            <div className="py-3 flex items-center justify-between gap-4">
+              <dt className="text-[#6c6c76]">Key fingerprint</dt>
+              <dd className="text-[#ededef] font-mono text-xs tabular-nums">{pending.fingerprint}</dd>
+            </div>
+          </dl>
+
+          <button
+            type="button"
+            onClick={onCancel}
+            className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-md border border-[#2a2a32] bg-[#141418] hover:border-[#3c3c47] hover:bg-[#1a1a20] text-sm font-medium text-[#ededef] transition-colors whitespace-nowrap"
+          >
+            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+            {status === 'pending' ? 'Cancel and exit' : 'Back to home'}
+          </button>
         </div>
-
-        <p className="text-sm leading-relaxed text-[#a1a9b8]">{description}</p>
-
-        <dl className="border-t border-b border-[#262b35] py-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between gap-4">
-            <dt className="text-[#a1a9b8]">Seçilən nick</dt>
-            <dd className="text-[#eceff4] font-medium">{pending.nick}</dd>
-          </div>
-          <div className="flex items-center justify-between gap-4">
-            <dt className="text-[#a1a9b8]">E2E açar izi</dt>
-            <dd className="text-[#eceff4] font-mono tabular-nums">{pending.fingerprint}</dd>
-          </div>
-        </dl>
-
-        <button
-          type="button"
-          onClick={onCancel}
-          className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg bg-[#1c2028] border border-[#262b35] hover:border-[#343b48] text-sm font-medium text-[#eceff4] transition-colors"
-        >
-          <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-          {status === 'pending' ? 'Ləğv et və çıx' : 'Baş səhifəyə qayıt'}
-        </button>
-      </div>
+      </main>
     </div>
   );
 }

@@ -6,13 +6,13 @@ export const MAX_SUPABASE_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
 export function validateRoomId(raw: string): { valid: boolean; cleaned: string; error?: string } {
   const cleaned = raw.replace(/\s+/g, '');
   if (!cleaned) {
-    return { valid: false, cleaned, error: '10 rəqəmli qrup ID daxil edilməlidir.' };
+    return { valid: false, cleaned, error: 'Please enter a 10-digit group ID.' };
   }
   if (!/^\d+$/.test(cleaned)) {
-    return { valid: false, cleaned, error: 'Qrup ID yalnız rəqəmlərdən ibarət olmalıdır.' };
+    return { valid: false, cleaned, error: 'Group ID must contain only digits.' };
   }
   if (cleaned.length !== 10) {
-    return { valid: false, cleaned, error: 'Qrup ID dəqiq 10 rəqəm olmalıdır.' };
+    return { valid: false, cleaned, error: 'Group ID must be exactly 10 digits.' };
   }
   return { valid: true, cleaned };
 }
@@ -38,10 +38,10 @@ export function generateRoomId(cryptoObj: Crypto = globalThis.crypto): string {
 export function validateNick(raw: string): { valid: boolean; cleaned: string; error?: string } {
   const cleaned = raw.trim().replace(/\s+/g, ' ');
   if (cleaned.length < 2) {
-    return { valid: false, cleaned, error: 'Nick ən azı 2 simvol olmalıdır.' };
+    return { valid: false, cleaned, error: 'Nickname must be at least 2 characters.' };
   }
   if (cleaned.length > 24) {
-    return { valid: false, cleaned, error: 'Nick ən çox 24 simvol ola bilər.' };
+    return { valid: false, cleaned, error: 'Nickname can be at most 24 characters.' };
   }
   return { valid: true, cleaned };
 }
@@ -50,10 +50,10 @@ export const MIN_PASSWORD_LENGTH = 10;
 
 export function validatePassword(raw: string): { valid: boolean; error?: string } {
   if (raw.length < MIN_PASSWORD_LENGTH) {
-    return { valid: false, error: `Şifrə ən azı ${MIN_PASSWORD_LENGTH} simvol olmalıdır.` };
+    return { valid: false, error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` };
   }
   if (raw.length > 128) {
-    return { valid: false, error: 'Şifrə ən çox 128 simvol ola bilər.' };
+    return { valid: false, error: 'Password can be at most 128 characters.' };
   }
   return { valid: true };
 }
@@ -71,12 +71,12 @@ export function getPasswordStrength(raw: string): {
   if (/[^a-zA-Z0-9]/.test(raw)) score += 1;
 
   if (score >= 4 && raw.length >= 12) {
-    return { level: 'strong', label: 'Güclü şifrə' };
+    return { level: 'strong', label: 'Strong password' };
   }
   if (score >= 2 && raw.length >= 10) {
-    return { level: 'medium', label: 'Orta şifrə' };
+    return { level: 'medium', label: 'Medium password' };
   }
-  return { level: 'weak', label: 'Zəif şifrə — daha uzun və qarışıq seçin' };
+  return { level: 'weak', label: 'Weak password — choose something longer and more complex' };
 }
 
 export function isSupabaseUrl(url: string): boolean {
@@ -94,18 +94,18 @@ export function normalizeServerUrl(
 ): { valid: boolean; url: string; mode: 'supabase' | 'relay'; error?: string } {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) {
-    return { valid: false, url: '', mode: 'supabase', error: 'Server / Supabase URL daxil edilməlidir.' };
+    return { valid: false, url: '', mode: 'supabase', error: 'Server / Supabase URL is required.' };
   }
 
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { valid: false, url: '', mode: 'supabase', error: 'Düzgün URL daxil edin (məs: https://layihe.supabase.co).' };
+    return { valid: false, url: '', mode: 'supabase', error: 'Enter a valid URL (e.g., https://project.supabase.co).' };
   }
 
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return { valid: false, url: '', mode: 'supabase', error: 'Yalnız https:// və ya http:// ünvanları qəbul olunur.' };
+    return { valid: false, url: '', mode: 'supabase', error: 'Only https:// and http:// URLs are allowed.' };
   }
 
   const normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`.replace(/\/+$/, '');
@@ -125,9 +125,9 @@ export function normalizeServerUrl(
 }
 
 export function sanitizeFileName(name: string): string {
-  const base = name.split(/[/\\]/).pop() ?? 'fayl';
+  const base = name.split(/[/\\]/).pop() ?? 'file';
   const cleaned = base.replace(/[\u0000-\u001f\u007f]/g, '').trim();
-  return cleaned.slice(0, 120) || 'fayl';
+  return cleaned.slice(0, 120) || 'file';
 }
 
 export function formatBytes(bytes: number): string {

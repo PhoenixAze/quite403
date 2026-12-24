@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Quite — Linux üçün yerli (native) masaüstü pəncərə başladıcısı.
-Kompüterdə heç bir localhost server və ya açıq port yaratmır.
-dist/ fayllarını yaddaşdan birbaşa custom `quite://app/` URI sxemi ilə yükləyir
-və Supabase serverinə birbaşa cihazdan HTTPS/WebSocket ilə bağlanır.
+Quite — Native desktop window launcher for Linux.
+Does not start any localhost server or open any local port.
+Loads dist/ files directly from memory via the custom `quite://app/` URI scheme
+and connects directly to Supabase over HTTPS/WebSocket.
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ import sys
 from urllib.parse import unquote, urlsplit
 import webbrowser
 
-# Fedora / Wayland / VM (VirtualBox, VMware, Mesa) mühitlərində WebKit2GTK 4.1
-# DMABuf renderer ağ/qara ekran və ya çöküş yarada bilir.
+# On Fedora / Wayland / VM environments (VirtualBox, VMware, Mesa), the WebKit2GTK 4.1
+# DMABuf renderer can cause blank/black screens or crashes.
 os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -38,10 +38,10 @@ try:
         except ValueError:
             continue
     if WEBKIT_VERSION is None:
-        raise ImportError("WebKit2 4.1 və ya 4.0 tapılmadı")
+        raise ImportError("WebKit2 4.1 or 4.0 not found")
     from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
 except (ImportError, ValueError) as exc:
-    sys.stderr.write(f"XƏTA: GTK3 / WebKit2 Python paketləri tapılmadı ({exc}).\n")
+    sys.stderr.write(f"ERROR: GTK3 / WebKit2 Python packages not found ({exc}).\n")
     sys.stderr.write("Kali / Debian / Ubuntu: sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1\n")
     sys.stderr.write("Fedora:                 sudo dnf install python3-gobject gtk3 webkit2gtk4.1\n")
     sys.exit(1)
@@ -78,7 +78,7 @@ def _resolve_dist_file(raw_path: str) -> Path | None:
     if not rel or rel.endswith("/"):
         rel = "index.html"
     candidate = (DIST_DIR / rel).resolve()
-    # Path traversal qoruması
+    # Path traversal protection
     if candidate != DIST_DIR and DIST_DIR not in candidate.parents:
         return None
     if candidate.is_file():
@@ -95,7 +95,7 @@ def _on_uri_request(request: "WebKit2.URISchemeRequest") -> None:
         request.finish_error(
             GLib.Error.new_literal(
                 Gio.io_error_quark(),
-                "Fayl tapılmadı",
+                "File not found",
                 Gio.IOErrorEnum.NOT_FOUND,
             )
         )
@@ -140,9 +140,9 @@ def _on_decide_policy(_webview, decision, decision_type) -> bool:
 
 
 def _sanitize_download_name(suggested: str | None) -> str:
-    base = Path(suggested or "quite-fayl").name
+    base = Path(suggested or "quite-file").name
     cleaned = "".join(ch for ch in base if ord(ch) >= 32 and ch not in '/\\').strip()
-    return cleaned[:120] or "quite-fayl"
+    return cleaned[:120] or "quite-file"
 
 
 def _unique_download_path(directory: Path, filename: str) -> Path:
@@ -194,7 +194,7 @@ def _create_persistent_context() -> "WebKit2.WebContext":
 
 
 def _on_load_failed(_webview, _event, failing_uri: str, error) -> bool:
-    sys.stderr.write(f"XƏTA: Səhifə yüklənmədi ({failing_uri}): {error}\n")
+    sys.stderr.write(f"ERROR: Failed to load page ({failing_uri}): {error}\n")
     return False
 
 
@@ -204,7 +204,7 @@ def _show_error_dialog(message: str) -> None:
         flags=0,
         message_type=Gtk.MessageType.ERROR,
         buttons=Gtk.ButtonsType.OK,
-        text="Quite açıla bilmədi",
+        text="Could not open Quite",
     )
     dialog.format_secondary_text(message)
     dialog.run()
@@ -219,10 +219,10 @@ def main() -> None:
 
     if not (DIST_DIR / "index.html").is_file():
         msg = (
-            f"'{DIST_DIR}' qovluğunda index.html tapılmadı.\n"
-            "Quite paketini yenidən quraşdırın (.deb və ya .rpm)."
+            f"index.html was not found in '{DIST_DIR}'.\n"
+            "Please reinstall the Quite package (.deb or .rpm)."
         )
-        sys.stderr.write(f"XƏTA: {msg}\n")
+        sys.stderr.write(f"ERROR: {msg}\n")
         _show_error_dialog(msg)
         sys.exit(1)
 
@@ -231,7 +231,7 @@ def main() -> None:
 
     context = _create_persistent_context()
     security = context.get_security_manager()
-    # quite:// sxemini Secure Context edirik ki, Web Crypto (AES-256-GCM) tam işləsin
+    # Register quite:// as a Secure Context so Web Crypto (AES-256-GCM) works fully
     context.register_uri_scheme("quite", _on_uri_request)
     security.register_uri_scheme_as_secure("quite")
     security.register_uri_scheme_as_cors_enabled("quite")

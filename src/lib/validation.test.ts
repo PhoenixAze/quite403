@@ -49,19 +49,19 @@ test('normalizeServerUrl detects supabase vs local relay mode', () => {
 
 test('validateNick and validatePassword enforce boundaries', () => {
   assert.equal(validateNick('A').valid, false);
-  assert.equal(validateNick('  Qonaq  ').cleaned, 'Qonaq');
+  assert.equal(validateNick('  Guest  ').cleaned, 'Guest');
   assert.equal(validateNick('x'.repeat(25)).valid, false);
   assert.equal(validatePassword('12345').valid, false);
   assert.equal(validatePassword('123456789').valid, false);
-  assert.equal(validatePassword('gizli-sifre-2026').valid, true);
+  assert.equal(validatePassword('secret-pass-2026').valid, true);
   assert.equal(getPasswordStrength('123456').level, 'weak');
-  assert.equal(getPasswordStrength('salam12345').level, 'medium');
-  assert.equal(getPasswordStrength('Gizli!Qrup#2026').level, 'strong');
+  assert.equal(getPasswordStrength('hello12345').level, 'medium');
+  assert.equal(getPasswordStrength('Secret!Group#2026').level, 'strong');
 });
 
 test('sanitizeFileName removes path traversal and control chars', () => {
   assert.equal(sanitizeFileName('../../etc/passwd'), 'passwd');
-  assert.equal(sanitizeFileName('sened\n.pdf'), 'sened.pdf');
+  assert.equal(sanitizeFileName('doc\n.pdf'), 'doc.pdf');
 });
 
 test('isSafeHttpUrl blocks javascript and data schemes', () => {
@@ -86,6 +86,6 @@ test('TTL helpers accurately track 24h expiry', () => {
   assert.equal(isExpired(past, now), true);
   assert.equal(isExpiringSoon(in30m, now), true);
   assert.equal(isExpiringSoon(in24h, now), false);
-  assert.equal(formatRemainingTtl(in24h, now), '24s 00d');
-  assert.equal(formatRemainingTtl(past, now), 'silindi');
+  assert.equal(formatRemainingTtl(in24h, now), '24h 00m');
+  assert.equal(formatRemainingTtl(past, now), 'expired');
 });

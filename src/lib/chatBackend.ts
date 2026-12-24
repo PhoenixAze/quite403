@@ -24,7 +24,7 @@ const supabaseCache = new Map<string, SupabaseClient>();
 
 function getSupabase(config: ServerConfig): SupabaseClient {
   if (!config.anonKey || config.anonKey.trim().length < 16) {
-    throw new Error('Supabase serveri üçün ictimai Anon açar (anon key) daxil edilməlidir.');
+    throw new Error('A public Supabase anon key is required.');
   }
   const cacheKey = `${config.url}::${config.anonKey}`;
   let client = supabaseCache.get(cacheKey);
@@ -118,7 +118,7 @@ async function relayFetch<T>(
   if (!res.ok) {
     throw new RelayHttpError(
       res.status,
-      typeof data.error === 'string' ? data.error : `Server xətası (${res.status})`
+      typeof data.error === 'string' ? data.error : `Server error (${res.status})`
     );
   }
   return data as T;
@@ -181,7 +181,7 @@ export async function lookupRoom(
     if (res.status === 404) return null;
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(typeof data.error === 'string' ? data.error : 'Qrup yoxlanarkən xəta baş verdi.');
+      throw new Error(typeof data.error === 'string' ? data.error : 'Failed to look up group.');
     }
     if (!data.exists || !data.room) return null;
     return {
@@ -197,7 +197,7 @@ export async function lookupRoom(
   });
 
   if (error) {
-    throw new Error(`Supabase xətası: ${error.message}`);
+    throw new Error(`Supabase error: ${error.message}`);
   }
   if (!data || typeof data !== 'object') return null;
   return mapRoomLookupRow(data as Record<string, unknown>);
@@ -253,9 +253,9 @@ export async function createRoom(
 
   if (error) {
     if (error.code === '23505') {
-      throw new Error('Bu 10 rəqəmli ID artıq mövcuddur. Başqa ID seçin.');
+      throw new Error('This 10-digit ID is already taken. Please choose another ID.');
     }
-    throw new Error(`Qrup yaradılmadı: ${error.message}`);
+    throw new Error(`Failed to create group: ${error.message}`);
   }
 
   return mapRoomRow(data as Record<string, unknown>);
@@ -291,7 +291,7 @@ export async function submitJoinRequest(
     if (!res.ok) {
       throw new JoinRequestError(
         parseJoinErrorCode(data.code),
-        typeof data.error === 'string' ? data.error : `Server xətası (${res.status})`,
+        typeof data.error === 'string' ? data.error : `Server error (${res.status})`,
         {
           remainingAttempts: typeof data.remainingAttempts === 'number' ? data.remainingAttempts : undefined,
           lockedUntil: typeof data.lockedUntil === 'string' ? data.lockedUntil : undefined,
@@ -315,16 +315,16 @@ export async function submitJoinRequest(
   });
 
   if (error) {
-    throw new Error(`Qoşulma sorğusu göndərilmədi: ${error.message}`);
+    throw new Error(`Failed to send join request: ${error.message}`);
   }
   const payload = (data && typeof data === 'object' ? data : null) as Record<string, unknown> | null;
   if (!payload) {
-    throw new Error('Serverdən gözlənilməz cavab alındı.');
+    throw new Error('Unexpected response received from server.');
   }
   if (payload.ok === false) {
     throw new JoinRequestError(
       parseJoinErrorCode(payload.error_code),
-      typeof payload.message === 'string' ? payload.message : 'Qoşulma sorğusu rədd edildi.',
+      typeof payload.message === 'string' ? payload.message : 'Join request was rejected.',
       {
         remainingAttempts: typeof payload.remaining_attempts === 'number' ? payload.remaining_attempts : undefined,
         lockedUntil: typeof payload.locked_until === 'string' ? payload.locked_until : undefined,
@@ -337,7 +337,7 @@ export async function submitJoinRequest(
       room: mapRoomRow(payload.room as Record<string, unknown>),
     };
   }
-  throw new Error('Serverdən gözlənilməz cavab alındı. Supabase schema.sql faylını yenidən icra edin.');
+  throw new Error('Unexpected response received from server. Please re-run Supabase schema.sql.');
 }
 
 export type JoinRequestCheckResult =
@@ -364,7 +364,7 @@ export async function fetchJoinRequestStatus(
       if (err instanceof RelayHttpError && (err.status === 404 || err.status === 403 || err.status === 401)) {
         return { state: 'not_found' };
       }
-      return { state: 'error', message: err instanceof Error ? err.message : 'Şəbəkə xətası' };
+      return { state: 'error', message: err instanceof Error ? err.message : 'Network error' };
     }
   }
 
@@ -386,7 +386,7 @@ export async function fetchJoinRequestStatus(
       request: mapJoinRequestRow(data as Record<string, unknown>),
     };
   } catch (err) {
-    return { state: 'error', message: err instanceof Error ? err.message : 'Şəbəkə xətası' };
+    return { state: 'error', message: err instanceof Error ? err.message : 'Network error' };
   }
 }
 
@@ -440,7 +440,7 @@ export async function decideJoinRequest(
     p_decision: decision,
     p_admin_token: adminToken,
   });
-  if (error) throw new Error(`Qərar icra olunmadı: ${error.message}`);
+  if (error) throw new Error(`Failed to apply decision: ${error.message}`);
 }
 
 export async function fetchMembers(
@@ -565,7 +565,7 @@ export async function sendEncryptedMessage(
     p_iv: params.iv,
     p_file_id: params.fileId ?? null,
   });
-  if (error) throw new Error(`Mesaj göndərilmədi: ${error.message}`);
+  if (error) throw new Error(`Failed to send message: ${error.message}`);
   return mapMessageRow(data as Record<string, unknown>);
 }
 
@@ -634,7 +634,7 @@ export async function uploadEncryptedFile(
   const { error: uploadErr } = await supabase.storage
     .from('sessiz-files')
     .upload(storagePath, bytes, { contentType: 'application/octet-stream', upsert: false });
-  if (uploadErr) throw new Error(`Fayl yüklənmədi: ${uploadErr.message}`);
+  if (uploadErr) throw new Error(`Failed to upload file: ${uploadErr.message}`);
 
   const { data, error } = await supabase.rpc('sessiz_register_file', {
     p_room_id: roomId,
@@ -646,7 +646,7 @@ export async function uploadEncryptedFile(
     p_size_bytes: params.sizeBytes,
   });
   if (error || !data || typeof data !== 'object') {
-    throw new Error(error?.message ?? 'Fayl qeydiyyatı xətası.');
+    throw new Error(error?.message ?? 'File registration error.');
   }
   const row = data as Record<string, unknown>;
   return { fileId: String(row.id), expiresAt: String(row.expires_at) };
@@ -673,14 +673,14 @@ export async function downloadEncryptedFile(
   });
 
   if (error || !meta || typeof meta !== 'object') {
-    throw new Error('Fayl tapılmadı və ya 24 saatlıq vaxtı bitdiyi üçün silinib.');
+    throw new Error('File not found or deleted after expiring (24 hours).');
   }
 
   const m = meta as Record<string, unknown>;
   const { data: blob, error: dlErr } = await supabase.storage
     .from('sessiz-files')
     .download(String(m.storage_path));
-  if (dlErr || !blob) throw new Error('Şifrəli fayl yüklənə bilmədi.');
+  if (dlErr || !blob) throw new Error('Failed to download encrypted file.');
 
   const arrayBuffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(arrayBuffer);
@@ -707,7 +707,7 @@ export async function triggerPurge(
   }
   const supabase = getSupabase(config);
   const { data, error } = await supabase.rpc('sessiz_purge_expired');
-  if (error) throw new Error(`Təmizləmə xətası: ${error.message}`);
+  if (error) throw new Error(`Cleanup error: ${error.message}`);
   const result = (data ?? {}) as Record<string, unknown>;
   return {
     deletedMessages: Number(result.deleted_messages ?? 0),

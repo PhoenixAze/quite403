@@ -2,5 +2,5 @@
 pub fn run() {
     tauri::Builder::default()
         .run(tauri::generate_context!())
-        .expect("Quite işə salınarkən xəta baş verdi");
+        .expect("Error occurred while starting Quite");
 }

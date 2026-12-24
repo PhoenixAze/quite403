@@ -37,7 +37,7 @@ jobs:
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
           if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_ANON_KEY" ]; then
-            echo "XƏTA: Repo Settings -> Secrets and variables -> Actions bölməsində VITE_SUPABASE_URL və VITE_SUPABASE_ANON_KEY əlavə edilməlidir."
+            echo "ERROR: Please add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Repo Settings -> Secrets and variables -> Actions."
             exit 1
           fi
 
@@ -134,7 +134,7 @@ jobs:
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
           if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_ANON_KEY" ]; then
-            echo "XƏTA: Repo Settings -> Secrets and variables -> Actions bölməsində VITE_SUPABASE_URL və VITE_SUPABASE_ANON_KEY əlavə edilməlidir."
+            echo "ERROR: Please add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Repo Settings -> Secrets and variables -> Actions."
             exit 1
           fi
 
@@ -176,7 +176,7 @@ jobs:
             npx --yes @tauri-apps/cli@^2 android build --apk --target aarch64
             UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort | head -n 1)
             if [ -z "$UNSIGNED_APK" ]; then
-              echo "XƏTA: Yığılmış APK faylı tapılmadı."
+              echo "ERROR: Built APK file not found."
               exit 1
             fi
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/quite-release.jks"
@@ -197,7 +197,7 @@ jobs:
             npx --yes @tauri-apps/cli@^2 android build --debug --apk --target aarch64
             DEBUG_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort | head -n 1)
             if [ -z "$DEBUG_APK" ]; then
-              echo "XƏTA: Yığılmış debug APK faylı tapılmadı."
+              echo "ERROR: Built debug APK file not found."
               exit 1
             fi
             cp "$DEBUG_APK" "release-android/quite-${VERSION}-android-arm64-debug.apk"

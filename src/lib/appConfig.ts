@@ -13,7 +13,7 @@ export function resolveAppServerConfig(): { config: ServerConfig | null; error?:
   if (envUrl && envAnonKey) {
     const norm = normalizeServerUrl(envUrl);
     if (!norm.valid) {
-      return { config: null, error: 'Tətbiqdəki Supabase URL düzgün deyil.' };
+      return { config: null, error: 'The configured Supabase URL is invalid.' };
     }
     return {
       config: {
@@ -47,6 +47,6 @@ export function resolveAppServerConfig(): { config: ServerConfig | null; error?:
   return {
     config: null,
     error:
-      'Supabase bağlantısı qurulmayıb. .env faylına VITE_SUPABASE_URL və VITE_SUPABASE_ANON_KEY əlavə edib tətbiqi yenidən yığın.',
+      'Supabase connection is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your .env file and rebuild the app.',
   };
 }

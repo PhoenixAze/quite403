@@ -1,6 +1,6 @@
 {
   "name": "Səssiz",
-  "description": "Linux üçün anonim, ucdan-uca şifrələnmiş (E2E) Supabase qrup mesajlaşma proqramı. DM yoxdur, 24 saatdan sonra avtomatik silinmə və admin təsdiqli giriş.",
+  "description": "Anonymous, end-to-end encrypted (E2E) Supabase group messaging app for Linux. No DMs, 24-hour auto-deletion, and admin-approved entry.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
