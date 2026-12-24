@@ -6,12 +6,18 @@ export interface ServerConfig {
   anonKey?: string;
 }
 
+export interface RoomLookupRecord {
+  id: string;
+  salt: string;
+  createdAt: string;
+}
+
 export interface PublicRoomRecord {
   id: string;
   titleCiphertext: string;
   titleIv: string;
   salt: string;
-  passwordVerifier: string;
+  passwordVerifier?: string;
   createdAt: string;
 }
 
@@ -96,5 +102,6 @@ export interface PendingSession {
   memberToken: string;
   fingerprint: string;
   expiresAt?: string;
+  rememberSession?: boolean;
   key: CryptoKey;
 }

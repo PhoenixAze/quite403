@@ -1,13 +1,13 @@
-import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   EncryptedMessageRecord,
   JoinRequestRecord,
   PublicRoomRecord,
+  RoomLookupRecord,
   RoomMember,
   ServerConfig,
 } from '../types';
-import { sha256Hex } from './crypto';
-import { TTL_MS } from './ttl';
+import { randomToken, sha256Hex } from './crypto';
 
 export interface RoomEventHandlers {
   onMessageCreated?: (msg: EncryptedMessageRecord) => void;
@@ -46,6 +46,60 @@ class RelayHttpError extends Error {
   }
 }
 
+export type JoinRequestErrorCode =
+  | 'wrong_password'
+  | 'locked_out'
+  | 'invalid_input'
+  | 'not_found'
+  | 'too_many_requests'
+  | 'unknown';
+
+export class JoinRequestError extends Error {
+  code: JoinRequestErrorCode;
+  remainingAttempts?: number;
+  lockedUntil?: string;
+  constructor(
+    code: JoinRequestErrorCode,
+    message: string,
+    extra?: { remainingAttempts?: number; lockedUntil?: string }
+  ) {
+    super(message);
+    this.name = 'JoinRequestError';
+    this.code = code;
+    this.remainingAttempts = extra?.remainingAttempts;
+    this.lockedUntil = extra?.lockedUntil;
+  }
+}
+
+const CLIENT_ID_STORAGE_KEY = 'quite.client_id.v1';
+let memoryClientId: string | null = null;
+
+function getOrCreateClientId(): string {
+  try {
+    const existing = window.localStorage.getItem(CLIENT_ID_STORAGE_KEY);
+    if (existing && existing.length >= 16) return existing;
+    const created = randomToken(24);
+    window.localStorage.setItem(CLIENT_ID_STORAGE_KEY, created);
+    return created;
+  } catch {
+    if (!memoryClientId) memoryClientId = randomToken(24);
+    return memoryClientId;
+  }
+}
+
+function parseJoinErrorCode(raw: unknown): JoinRequestErrorCode {
+  if (
+    raw === 'wrong_password' ||
+    raw === 'locked_out' ||
+    raw === 'invalid_input' ||
+    raw === 'not_found' ||
+    raw === 'too_many_requests'
+  ) {
+    return raw;
+  }
+  return 'unknown';
+}
+
 async function relayFetch<T>(
   baseUrl: string,
   path: string,
@@ -70,10 +124,58 @@ async function relayFetch<T>(
   return data as T;
 }
 
+function mapRoomRow(data: Record<string, unknown>): PublicRoomRecord {
+  const mapped: PublicRoomRecord = {
+    id: String(data.id),
+    titleCiphertext: String(data.title_ciphertext),
+    titleIv: String(data.title_iv),
+    salt: String(data.salt),
+    createdAt: String(data.created_at),
+  };
+  if (typeof data.password_verifier === 'string' && data.password_verifier.length > 0) {
+    mapped.passwordVerifier = data.password_verifier;
+  }
+  return mapped;
+}
+
+function mapRoomLookupRow(data: Record<string, unknown>): RoomLookupRecord {
+  return {
+    id: String(data.id),
+    salt: String(data.salt),
+    createdAt: String(data.created_at),
+  };
+}
+
+function mapJoinRequestRow(row: Record<string, unknown>): JoinRequestRecord {
+  return {
+    id: String(row.id),
+    roomId: String(row.room_id),
+    sessionId: String(row.session_id),
+    nick: String(row.nick),
+    status: (row.status === 'approved' || row.status === 'rejected' ? row.status : 'pending'),
+    createdAt: String(row.created_at),
+    expiresAt: String(row.expires_at),
+  };
+}
+
+function mapMessageRow(row: Record<string, unknown>): EncryptedMessageRecord {
+  return {
+    id: String(row.id),
+    roomId: String(row.room_id),
+    senderSessionId: String(row.sender_session_id),
+    messageType: row.message_type === 'file' ? 'file' : 'text',
+    ciphertext: String(row.ciphertext),
+    iv: String(row.iv),
+    fileId: typeof row.file_id === 'string' ? row.file_id : null,
+    createdAt: String(row.created_at),
+    expiresAt: String(row.expires_at),
+  };
+}
+
 export async function lookupRoom(
   config: ServerConfig,
   roomId: string
-): Promise<PublicRoomRecord | null> {
+): Promise<RoomLookupRecord | null> {
   if (config.mode === 'relay') {
     const res = await fetch(`${config.url}/api/relay/rooms/${encodeURIComponent(roomId)}`);
     if (res.status === 404) return null;
@@ -82,28 +184,23 @@ export async function lookupRoom(
       throw new Error(typeof data.error === 'string' ? data.error : 'Qrup yoxlanarkən xəta baş verdi.');
     }
     if (!data.exists || !data.room) return null;
-    return data.room as PublicRoomRecord;
+    return {
+      id: String(data.room.id),
+      salt: String(data.room.salt),
+      createdAt: String(data.room.createdAt),
+    };
   }
 
   const supabase = getSupabase(config);
-  const { data, error } = await supabase
-    .from('rooms')
-    .select('id, title_ciphertext, title_iv, salt, password_verifier, created_at')
-    .eq('id', roomId)
-    .maybeSingle();
+  const { data, error } = await supabase.rpc('sessiz_lookup_room', {
+    p_room_id: roomId,
+  });
 
   if (error) {
     throw new Error(`Supabase xətası: ${error.message}`);
   }
-  if (!data) return null;
-  return {
-    id: data.id,
-    titleCiphertext: data.title_ciphertext,
-    titleIv: data.title_iv,
-    salt: data.salt,
-    passwordVerifier: data.password_verifier,
-    createdAt: data.created_at,
-  };
+  if (!data || typeof data !== 'object') return null;
+  return mapRoomLookupRow(data as Record<string, unknown>);
 }
 
 export async function createRoom(
@@ -142,19 +239,17 @@ export async function createRoom(
   }
 
   const supabase = getSupabase(config);
-  const { data, error } = await supabase
-    .from('rooms')
-    .insert({
-      id: params.id,
-      title_ciphertext: params.titleCiphertext,
-      title_iv: params.titleIv,
-      salt: params.salt,
-      password_verifier: params.passwordVerifier,
-      admin_token_hash: adminTokenHash,
-      admin_session_id: params.adminSessionId,
-    })
-    .select('id, title_ciphertext, title_iv, salt, password_verifier, created_at')
-    .single();
+  const { data, error } = await supabase.rpc('sessiz_create_room', {
+    p_id: params.id,
+    p_title_ciphertext: params.titleCiphertext,
+    p_title_iv: params.titleIv,
+    p_salt: params.salt,
+    p_password_verifier: params.passwordVerifier,
+    p_admin_token_hash: adminTokenHash,
+    p_member_token_hash: memberTokenHash,
+    p_admin_session_id: params.adminSessionId,
+    p_admin_nick: params.adminNick,
+  });
 
   if (error) {
     if (error.code === '23505') {
@@ -163,35 +258,7 @@ export async function createRoom(
     throw new Error(`Qrup yaradılmadı: ${error.message}`);
   }
 
-  const { error: memberError } = await supabase.from('members').insert({
-    room_id: params.id,
-    session_id: params.adminSessionId,
-    nick: params.adminNick,
-    role: 'admin',
-    token_hash: memberTokenHash,
-  });
-
-  if (memberError) {
-    // Best-effort rollback so failed admin registration does not leave an orphaned room ID
-    try {
-      await supabase.rpc('sessiz_destroy_room', {
-        p_room_id: params.id,
-        p_admin_token: params.adminToken,
-      });
-    } catch {
-      // Ignore rollback failure and surface the original member insert error
-    }
-    throw new Error(`Admin qeydiyyatı xətası: ${memberError.message}`);
-  }
-
-  return {
-    id: data.id,
-    titleCiphertext: data.title_ciphertext,
-    titleIv: data.title_iv,
-    salt: data.salt,
-    passwordVerifier: data.password_verifier,
-    createdAt: data.created_at,
-  };
+  return mapRoomRow(data as Record<string, unknown>);
 }
 
 export async function submitJoinRequest(
@@ -203,15 +270,15 @@ export async function submitJoinRequest(
     memberToken: string;
     passwordVerifier: string;
   }
-): Promise<JoinRequestRecord> {
+): Promise<{ request: JoinRequestRecord; room: PublicRoomRecord }> {
   const tokenHash = await sha256Hex(params.memberToken);
 
   if (config.mode === 'relay') {
-    const res = await relayFetch<{ request: JoinRequestRecord }>(
-      config.url,
-      `/api/relay/rooms/${encodeURIComponent(params.roomId)}/join-requests`,
+    const res = await fetch(
+      `${config.url}/api/relay/rooms/${encodeURIComponent(params.roomId)}/join-requests`,
       {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sessionId: params.sessionId,
           nick: params.nick,
@@ -220,36 +287,57 @@ export async function submitJoinRequest(
         }),
       }
     );
-    return res.request;
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new JoinRequestError(
+        parseJoinErrorCode(data.code),
+        typeof data.error === 'string' ? data.error : `Server xətası (${res.status})`,
+        {
+          remainingAttempts: typeof data.remainingAttempts === 'number' ? data.remainingAttempts : undefined,
+          lockedUntil: typeof data.lockedUntil === 'string' ? data.lockedUntil : undefined,
+        }
+      );
+    }
+    return {
+      request: data.request as JoinRequestRecord,
+      room: data.room as PublicRoomRecord,
+    };
   }
 
   const supabase = getSupabase(config);
-  const expiresAt = new Date(Date.now() + TTL_MS).toISOString();
-  const { data, error } = await supabase
-    .from('join_requests')
-    .insert({
-      room_id: params.roomId,
-      session_id: params.sessionId,
-      nick: params.nick,
-      token_hash: tokenHash,
-      status: 'pending',
-      expires_at: expiresAt,
-    })
-    .select('id, room_id, session_id, nick, status, created_at, expires_at')
-    .single();
+  const { data, error } = await supabase.rpc('sessiz_submit_join_request', {
+    p_room_id: params.roomId,
+    p_session_id: params.sessionId,
+    p_nick: params.nick,
+    p_token_hash: tokenHash,
+    p_password_verifier: params.passwordVerifier,
+    p_client_id: getOrCreateClientId(),
+  });
 
   if (error) {
     throw new Error(`Qoşulma sorğusu göndərilmədi: ${error.message}`);
   }
-  return {
-    id: data.id,
-    roomId: data.room_id,
-    sessionId: data.session_id,
-    nick: data.nick,
-    status: data.status,
-    createdAt: data.created_at,
-    expiresAt: data.expires_at,
-  };
+  const payload = (data && typeof data === 'object' ? data : null) as Record<string, unknown> | null;
+  if (!payload) {
+    throw new Error('Serverdən gözlənilməz cavab alındı.');
+  }
+  if (payload.ok === false) {
+    throw new JoinRequestError(
+      parseJoinErrorCode(payload.error_code),
+      typeof payload.message === 'string' ? payload.message : 'Qoşulma sorğusu rədd edildi.',
+      {
+        remainingAttempts: typeof payload.remaining_attempts === 'number' ? payload.remaining_attempts : undefined,
+        lockedUntil: typeof payload.locked_until === 'string' ? payload.locked_until : undefined,
+      }
+    );
+  }
+  if (payload.ok === true && payload.request && payload.room) {
+    return {
+      request: mapJoinRequestRow(payload.request as Record<string, unknown>),
+      room: mapRoomRow(payload.room as Record<string, unknown>),
+    };
+  }
+  throw new Error('Serverdən gözlənilməz cavab alındı. Supabase schema.sql faylını yenidən icra edin.');
 }
 
 export type JoinRequestCheckResult =
@@ -282,29 +370,20 @@ export async function fetchJoinRequestStatus(
 
   try {
     const supabase = getSupabase(config);
-    const { data, error } = await supabase
-      .from('join_requests')
-      .select('id, room_id, session_id, nick, status, created_at, expires_at')
-      .eq('room_id', roomId)
-      .eq('id', requestId)
-      .maybeSingle();
+    const { data, error } = await supabase.rpc('sessiz_check_join_request', {
+      p_room_id: roomId,
+      p_request_id: requestId,
+      p_member_token: memberToken,
+    });
     if (error) {
       return { state: 'error', message: error.message };
     }
-    if (!data) {
+    if (!data || typeof data !== 'object') {
       return { state: 'not_found' };
     }
     return {
       state: 'ok',
-      request: {
-        id: data.id,
-        roomId: data.room_id,
-        sessionId: data.session_id,
-        nick: data.nick,
-        status: data.status,
-        createdAt: data.created_at,
-        expiresAt: data.expires_at,
-      },
+      request: mapJoinRequestRow(data as Record<string, unknown>),
     };
   } catch (err) {
     return { state: 'error', message: err instanceof Error ? err.message : 'Şəbəkə xətası' };
@@ -327,24 +406,14 @@ export async function fetchPendingRequests(
   }
 
   const supabase = getSupabase(config);
-  const { data, error } = await supabase
-    .from('join_requests')
-    .select('id, room_id, session_id, nick, status, created_at, expires_at')
-    .eq('room_id', roomId)
-    .eq('status', 'pending')
-    .gt('expires_at', new Date().toISOString())
-    .order('created_at', { ascending: true });
+  const { data, error } = await supabase.rpc('sessiz_list_pending_requests', {
+    p_room_id: roomId,
+    p_admin_token: adminToken,
+  });
 
   if (error) throw new Error(error.message);
-  return (data ?? []).map((row) => ({
-    id: row.id,
-    roomId: row.room_id,
-    sessionId: row.session_id,
-    nick: row.nick,
-    status: row.status,
-    createdAt: row.created_at,
-    expiresAt: row.expires_at,
-  }));
+  const list = Array.isArray(data) ? data : [];
+  return list.map((row) => mapJoinRequestRow(row as Record<string, unknown>));
 }
 
 export async function decideJoinRequest(
@@ -390,18 +459,21 @@ export async function fetchMembers(
   }
 
   const supabase = getSupabase(config);
-  const { data, error } = await supabase
-    .from('members')
-    .select('session_id, nick, role, joined_at')
-    .eq('room_id', roomId)
-    .order('joined_at', { ascending: true });
+  const { data, error } = await supabase.rpc('sessiz_list_members', {
+    p_room_id: roomId,
+    p_token: token,
+  });
   if (error) throw new Error(error.message);
-  return (data ?? []).map((row) => ({
-    sessionId: row.session_id,
-    nick: row.nick,
-    role: row.role,
-    joinedAt: row.joined_at,
-  }));
+  const list = Array.isArray(data) ? data : [];
+  return list.map((row) => {
+    const r = row as Record<string, unknown>;
+    return {
+      sessionId: String(r.session_id),
+      nick: String(r.nick),
+      role: r.role === 'admin' ? 'admin' : 'member',
+      joinedAt: String(r.joined_at),
+    };
+  });
 }
 
 export async function removeMember(
@@ -445,24 +517,13 @@ export async function fetchMessages(
   }
 
   const supabase = getSupabase(config);
-  const { data, error } = await supabase
-    .from('messages')
-    .select('id, room_id, sender_session_id, message_type, ciphertext, iv, file_id, created_at, expires_at')
-    .eq('room_id', roomId)
-    .gt('expires_at', new Date().toISOString())
-    .order('created_at', { ascending: true });
+  const { data, error } = await supabase.rpc('sessiz_list_messages', {
+    p_room_id: roomId,
+    p_token: token,
+  });
   if (error) throw new Error(error.message);
-  return (data ?? []).map((row) => ({
-    id: row.id,
-    roomId: row.room_id,
-    senderSessionId: row.sender_session_id,
-    messageType: row.message_type,
-    ciphertext: row.ciphertext,
-    iv: row.iv,
-    fileId: row.file_id,
-    createdAt: row.created_at,
-    expiresAt: row.expires_at,
-  }));
+  const list = Array.isArray(data) ? data : [];
+  return list.map((row) => mapMessageRow(row as Record<string, unknown>));
 }
 
 export async function sendEncryptedMessage(
@@ -496,32 +557,16 @@ export async function sendEncryptedMessage(
   }
 
   const supabase = getSupabase(config);
-  const expiresAt = new Date(Date.now() + TTL_MS).toISOString();
-  const { data, error } = await supabase
-    .from('messages')
-    .insert({
-      room_id: roomId,
-      sender_session_id: params.senderSessionId,
-      message_type: params.messageType,
-      ciphertext: params.ciphertext,
-      iv: params.iv,
-      file_id: params.fileId ?? null,
-      expires_at: expiresAt,
-    })
-    .select('id, room_id, sender_session_id, message_type, ciphertext, iv, file_id, created_at, expires_at')
-    .single();
+  const { data, error } = await supabase.rpc('sessiz_send_message', {
+    p_room_id: roomId,
+    p_member_token: memberToken,
+    p_message_type: params.messageType,
+    p_ciphertext: params.ciphertext,
+    p_iv: params.iv,
+    p_file_id: params.fileId ?? null,
+  });
   if (error) throw new Error(`Mesaj göndərilmədi: ${error.message}`);
-  return {
-    id: data.id,
-    roomId: data.room_id,
-    senderSessionId: data.sender_session_id,
-    messageType: data.message_type,
-    ciphertext: data.ciphertext,
-    iv: data.iv,
-    fileId: data.file_id,
-    createdAt: data.created_at,
-    expiresAt: data.expires_at,
-  };
+  return mapMessageRow(data as Record<string, unknown>);
 }
 
 export async function deleteEncryptedMessage(
@@ -541,41 +586,12 @@ export async function deleteEncryptedMessage(
   }
 
   const supabase = getSupabase(config);
-  let storagePath: string | null = null;
-  try {
-    const { data: msgMeta } = await supabase
-      .from('messages')
-      .select('file_id')
-      .eq('room_id', roomId)
-      .eq('id', messageId)
-      .maybeSingle();
-    if (msgMeta?.file_id) {
-      const { data: fileMeta } = await supabase
-        .from('encrypted_files')
-        .select('storage_path')
-        .eq('room_id', roomId)
-        .eq('id', msgMeta.file_id)
-        .maybeSingle();
-      storagePath = fileMeta?.storage_path ?? null;
-    }
-  } catch {
-    // Best-effort lookup for Storage API cleanup
-  }
-
   const { error } = await supabase.rpc('sessiz_delete_message', {
     p_room_id: roomId,
     p_message_id: messageId,
     p_token: token,
   });
   if (error) throw new Error(error.message);
-
-  if (storagePath) {
-    try {
-      await supabase.storage.from('sessiz-files').remove([storagePath]);
-    } catch {
-      // Ignore storage cleanup error after DB record is deleted
-    }
-  }
 }
 
 export async function uploadEncryptedFile(
@@ -609,7 +625,8 @@ export async function uploadEncryptedFile(
   }
 
   const supabase = getSupabase(config);
-  const storagePath = `${roomId}/${crypto.randomUUID()}.bin`;
+  // 256-bit unguessable object name matching the bucket path regex policy
+  const storagePath = `${roomId}/${randomToken(32)}.bin`;
   const binary = atob(params.encryptedBase64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -619,30 +636,20 @@ export async function uploadEncryptedFile(
     .upload(storagePath, bytes, { contentType: 'application/octet-stream', upsert: false });
   if (uploadErr) throw new Error(`Fayl yüklənmədi: ${uploadErr.message}`);
 
-  const expiresAt = new Date(Date.now() + TTL_MS).toISOString();
-  const { data, error } = await supabase
-    .from('encrypted_files')
-    .insert({
-      room_id: roomId,
-      storage_path: storagePath,
-      iv: params.iv,
-      meta_ciphertext: params.metaCiphertext,
-      meta_iv: params.metaIv,
-      size_bytes: params.sizeBytes,
-      expires_at: expiresAt,
-    })
-    .select('id, expires_at')
-    .single();
-  if (error) {
-    // Avoid leaving orphaned encrypted blobs in Storage if metadata insert fails
-    try {
-      await supabase.storage.from('sessiz-files').remove([storagePath]);
-    } catch {
-      // Ignore cleanup error
-    }
-    throw new Error(error.message);
+  const { data, error } = await supabase.rpc('sessiz_register_file', {
+    p_room_id: roomId,
+    p_member_token: memberToken,
+    p_storage_path: storagePath,
+    p_iv: params.iv,
+    p_meta_ciphertext: params.metaCiphertext,
+    p_meta_iv: params.metaIv,
+    p_size_bytes: params.sizeBytes,
+  });
+  if (error || !data || typeof data !== 'object') {
+    throw new Error(error?.message ?? 'Fayl qeydiyyatı xətası.');
   }
-  return { fileId: data.id, expiresAt: data.expires_at };
+  const row = data as Record<string, unknown>;
+  return { fileId: String(row.id), expiresAt: String(row.expires_at) };
 }
 
 export async function downloadEncryptedFile(
@@ -659,21 +666,20 @@ export async function downloadEncryptedFile(
   }
 
   const supabase = getSupabase(config);
-  const { data: meta, error } = await supabase
-    .from('encrypted_files')
-    .select('storage_path, iv, meta_ciphertext, meta_iv, expires_at')
-    .eq('room_id', roomId)
-    .eq('id', fileId)
-    .gt('expires_at', new Date().toISOString())
-    .maybeSingle();
+  const { data: meta, error } = await supabase.rpc('sessiz_get_file_meta', {
+    p_room_id: roomId,
+    p_file_id: fileId,
+    p_token: token,
+  });
 
-  if (error || !meta) {
+  if (error || !meta || typeof meta !== 'object') {
     throw new Error('Fayl tapılmadı və ya 24 saatlıq vaxtı bitdiyi üçün silinib.');
   }
 
+  const m = meta as Record<string, unknown>;
   const { data: blob, error: dlErr } = await supabase.storage
     .from('sessiz-files')
-    .download(meta.storage_path);
+    .download(String(m.storage_path));
   if (dlErr || !blob) throw new Error('Şifrəli fayl yüklənə bilmədi.');
 
   const arrayBuffer = await blob.arrayBuffer();
@@ -685,9 +691,9 @@ export async function downloadEncryptedFile(
   }
   return {
     encryptedData: btoa(binary),
-    iv: meta.iv,
-    metaCiphertext: meta.meta_ciphertext,
-    metaIv: meta.meta_iv,
+    iv: String(m.iv),
+    metaCiphertext: String(m.meta_ciphertext),
+    metaIv: String(m.meta_iv),
   };
 }
 
@@ -702,21 +708,10 @@ export async function triggerPurge(
   const supabase = getSupabase(config);
   const { data, error } = await supabase.rpc('sessiz_purge_expired');
   if (error) throw new Error(`Təmizləmə xətası: ${error.message}`);
-
-  const storagePaths = Array.isArray(data?.deleted_storage_paths)
-    ? (data.deleted_storage_paths as string[]).filter((p) => typeof p === 'string' && p.length > 0)
-    : [];
-  if (storagePaths.length > 0) {
-    try {
-      await supabase.storage.from('sessiz-files').remove(storagePaths);
-    } catch {
-      // Ignore storage cleanup error after DB rows are removed
-    }
-  }
-
+  const result = (data ?? {}) as Record<string, unknown>;
   return {
-    deletedMessages: Number(data?.deleted_messages ?? 0),
-    deletedFiles: Number(data?.deleted_files ?? 0),
+    deletedMessages: Number(result.deleted_messages ?? 0),
+    deletedFiles: Number(result.deleted_files ?? 0),
   };
 }
 
@@ -730,32 +725,11 @@ export async function destroyRoom(
     return;
   }
   const supabase = getSupabase(config);
-  let storagePaths: string[] = [];
-  try {
-    const { data: filesMeta } = await supabase
-      .from('encrypted_files')
-      .select('storage_path')
-      .eq('room_id', roomId);
-    storagePaths = (filesMeta ?? [])
-      .map((f) => f.storage_path)
-      .filter((p): p is string => typeof p === 'string' && p.length > 0);
-  } catch {
-    // Best-effort storage listing before destroying room
-  }
-
   const { error } = await supabase.rpc('sessiz_destroy_room', {
     p_room_id: roomId,
     p_admin_token: adminToken,
   });
   if (error) throw new Error(error.message);
-
-  if (storagePaths.length > 0) {
-    try {
-      await supabase.storage.from('sessiz-files').remove(storagePaths);
-    } catch {
-      // Ignore storage cleanup failure after DB room is deleted
-    }
-  }
 }
 
 export function subscribeToRoom(
@@ -830,100 +804,7 @@ export function subscribeToRoom(
     };
   }
 
-  const supabase = getSupabase(config);
-  const channel: RealtimeChannel = supabase
-    .channel(`sessiz-room-${roomId}`)
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
-      (payload) => {
-        const row = payload.new as Record<string, string | null>;
-        if (!row?.id) return;
-        handlers.onMessageCreated?.({
-          id: row.id,
-          roomId: String(row.room_id),
-          senderSessionId: String(row.sender_session_id),
-          messageType: row.message_type === 'file' ? 'file' : 'text',
-          ciphertext: String(row.ciphertext),
-          iv: String(row.iv),
-          fileId: row.file_id,
-          createdAt: String(row.created_at),
-          expiresAt: String(row.expires_at),
-        });
-      }
-    )
-    .on(
-      'postgres_changes',
-      { event: 'DELETE', schema: 'public', table: 'messages' },
-      (payload) => {
-        const oldRow = payload.old as Record<string, string>;
-        if (!oldRow?.id) return;
-        if (oldRow.room_id && oldRow.room_id !== roomId) return;
-        handlers.onMessageDeleted?.(oldRow.id);
-      }
-    )
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'join_requests', filter: `room_id=eq.${roomId}` },
-      (payload) => {
-        const row = payload.new as Record<string, string>;
-        if (!row?.id) return;
-        handlers.onJoinRequestCreated?.({
-          id: row.id,
-          roomId: row.room_id,
-          sessionId: row.session_id,
-          nick: row.nick,
-          status: row.status as 'pending' | 'approved' | 'rejected',
-          createdAt: row.created_at,
-          expiresAt: row.expires_at,
-        });
-      }
-    )
-    .on(
-      'postgres_changes',
-      { event: 'UPDATE', schema: 'public', table: 'join_requests', filter: `room_id=eq.${roomId}` },
-      (payload) => {
-        const row = payload.new as Record<string, string>;
-        if (!row?.id) return;
-        handlers.onJoinRequestUpdated?.({
-          id: row.id,
-          sessionId: row.session_id,
-          status: row.status as 'pending' | 'approved' | 'rejected',
-        });
-      }
-    )
-    .on(
-      'postgres_changes',
-      { event: 'INSERT', schema: 'public', table: 'members', filter: `room_id=eq.${roomId}` },
-      (payload) => {
-        const row = payload.new as Record<string, string>;
-        if (!row?.session_id) return;
-        handlers.onMemberJoined?.({
-          sessionId: row.session_id,
-          nick: row.nick,
-          role: row.role === 'admin' ? 'admin' : 'member',
-          joinedAt: row.joined_at,
-        });
-      }
-    )
-    .on(
-      'postgres_changes',
-      { event: 'DELETE', schema: 'public', table: 'members', filter: `room_id=eq.${roomId}` },
-      (payload) => {
-        const oldRow = payload.old as Record<string, string>;
-        if (oldRow?.session_id) handlers.onMemberRemoved?.(oldRow.session_id);
-      }
-    )
-    .on(
-      'postgres_changes',
-      { event: 'DELETE', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` },
-      () => {
-        handlers.onRoomDestroyed?.();
-      }
-    )
-    .subscribe();
-
-  return () => {
-    void supabase.removeChannel(channel);
-  };
+  // Supabase tables are locked down behind default-deny RLS; views reconcile via
+  // token-authenticated RPC polling so no table rows are ever exposed over public channels.
+  return () => {};
 }

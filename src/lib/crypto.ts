@@ -1,7 +1,7 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-const PBKDF2_ITERATIONS = 120_000;
+const PBKDF2_ITERATIONS = 310_000;
 
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';

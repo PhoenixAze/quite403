@@ -73,7 +73,6 @@ function isValidRoomRecord(value: unknown): value is PublicRoomRecord {
     typeof v.titleCiphertext === 'string' &&
     typeof v.titleIv === 'string' &&
     typeof v.salt === 'string' &&
-    typeof v.passwordVerifier === 'string' &&
     typeof v.createdAt === 'string'
   );
 }

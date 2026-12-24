@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -8,10 +8,12 @@ import {
   Lock,
   RefreshCw,
 } from 'lucide-react';
-import type { PublicRoomRecord, ServerConfig } from '../types';
+import type { PublicRoomRecord, RoomLookupRecord, ServerConfig } from '../types';
 import {
   formatRoomId,
   generateRoomId,
+  getPasswordStrength,
+  MIN_PASSWORD_LENGTH,
   validateNick,
   validatePassword,
   validateRoomId,
@@ -25,7 +27,7 @@ import {
   randomToken,
 } from '../lib/crypto';
 import { resolveAppServerConfig } from '../lib/appConfig';
-import { createRoom, lookupRoom, submitJoinRequest } from '../lib/chatBackend';
+import { createRoom, JoinRequestError, lookupRoom, submitJoinRequest } from '../lib/chatBackend';
 
 export type EntryMode = 'join-lookup' | 'join-auth' | 'create';
 
@@ -40,6 +42,7 @@ interface EntryViewProps {
     memberToken: string;
     fingerprint: string;
     expiresAt?: string;
+    rememberSession: boolean;
     key: CryptoKey;
   }) => void;
   onRoomCreated: (data: {
@@ -51,6 +54,7 @@ interface EntryViewProps {
     memberToken: string;
     adminToken: string;
     fingerprint: string;
+    rememberSession: boolean;
     key: CryptoKey;
   }) => void;
 }
@@ -60,7 +64,7 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
 
   // Join flow state (Group ID -> Nick + Password -> Admin Approval)
   const [joinRoomId, setJoinRoomId] = useState('');
-  const [foundRoom, setFoundRoom] = useState<PublicRoomRecord | null>(null);
+  const [foundRoom, setFoundRoom] = useState<RoomLookupRecord | null>(null);
   const [foundServer, setFoundServer] = useState<ServerConfig | null>(null);
   const [joinPassword, setJoinPassword] = useState('');
   const [joinNick, setJoinNick] = useState('');
@@ -73,13 +77,42 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
   const [createPasswordConfirm, setCreatePasswordConfirm] = useState('');
   const [createNick, setCreateNick] = useState('');
   const [showCreatePassword, setShowCreatePassword] = useState(false);
+  const [rememberSession, setRememberSession] = useState(true);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lockedUntilMs, setLockedUntilMs] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const passwordStrength = getPasswordStrength(createPassword);
+  const lockoutRemainingMs = lockedUntilMs ? Math.max(0, lockedUntilMs - nowMs) : 0;
+  const isLockedOut = lockoutRemainingMs > 0;
+
+  useEffect(() => {
+    if (!lockedUntilMs) return;
+    const update = () => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= lockedUntilMs) {
+        setLockedUntilMs(null);
+      }
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [lockedUntilMs]);
+
+  const formatLockout = (ms: number): string => {
+    const totalSeconds = Math.ceil(ms / 1000);
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  };
 
   const switchMode = (next: EntryMode) => {
     setMode(next);
     setError(null);
+    setLockedUntilMs(null);
     if (next === 'join-lookup') {
       setFoundRoom(null);
       setFoundServer(null);
@@ -122,7 +155,7 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
 
   const handleJoinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!foundRoom || !foundServer) return;
+    if (!foundRoom || !foundServer || isLockedOut) return;
     setError(null);
 
     const nickCheck = validateNick(joinNick);
@@ -137,23 +170,14 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
 
     setBusy(true);
     try {
-      const derived = await deriveRoomCrypto(joinPassword, foundRoom.salt, { extractable: true });
-      if (derived.passwordVerifier !== foundRoom.passwordVerifier) {
-        setError('Qrup şifrəsi yanlışdır.');
-        return;
-      }
-
-      let decryptedTitle = `Qrup ${formatRoomId(foundRoom.id)}`;
-      try {
-        decryptedTitle = await decryptText(derived.key, foundRoom.titleCiphertext, foundRoom.titleIv);
-      } catch {
-        // Fallback title
-      }
+      const derived = await deriveRoomCrypto(joinPassword, foundRoom.salt, {
+        extractable: rememberSession,
+      });
 
       const sessionId = randomSessionId();
       const memberToken = randomToken(32);
 
-      const req = await submitJoinRequest(foundServer, {
+      const { request, room } = await submitJoinRequest(foundServer, {
         roomId: foundRoom.id,
         sessionId,
         nick: nickCheck.cleaned,
@@ -161,19 +185,35 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
         passwordVerifier: derived.passwordVerifier,
       });
 
+      let decryptedTitle = `Qrup ${formatRoomId(room.id)}`;
+      try {
+        decryptedTitle = await decryptText(derived.key, room.titleCiphertext, room.titleIv);
+      } catch {
+        // Fallback title
+      }
+
+      setLockedUntilMs(null);
       onJoinedPending({
         server: foundServer,
-        room: foundRoom,
+        room,
         roomTitle: decryptedTitle,
-        requestId: req.id,
+        requestId: request.id,
         nick: nickCheck.cleaned,
         sessionId,
         memberToken,
         fingerprint: derived.fingerprint,
-        expiresAt: req.expiresAt,
+        expiresAt: request.expiresAt,
+        rememberSession,
         key: derived.key,
       });
     } catch (err) {
+      if (err instanceof JoinRequestError && err.code === 'locked_out' && err.lockedUntil) {
+        const parsed = Date.parse(err.lockedUntil);
+        if (!Number.isNaN(parsed) && parsed > Date.now()) {
+          setLockedUntilMs(parsed);
+          setNowMs(Date.now());
+        }
+      }
       setError(err instanceof Error ? err.message : 'Sorğu göndərilmədi.');
     } finally {
       setBusy(false);
@@ -202,7 +242,7 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
     }
     const pwCheck = validatePassword(createPassword);
     if (!pwCheck.valid) {
-      setError(pwCheck.error ?? 'Şifrə ən azı 6 simvol olmalıdır.');
+      setError(pwCheck.error ?? `Şifrə ən azı ${MIN_PASSWORD_LENGTH} simvol olmalıdır.`);
       return;
     }
     if (createPassword !== createPasswordConfirm) {
@@ -213,7 +253,9 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
     setBusy(true);
     try {
       const salt = randomSaltBase64(16);
-      const derived = await deriveRoomCrypto(createPassword, salt, { extractable: true });
+      const derived = await deriveRoomCrypto(createPassword, salt, {
+        extractable: rememberSession,
+      });
       const titlePlain = createTitle.trim() || `Qrup ${formatRoomId(idCheck.cleaned)}`;
       const encryptedTitle = await encryptText(derived.key, titlePlain);
 
@@ -242,6 +284,7 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
         memberToken,
         adminToken,
         fingerprint: derived.fingerprint,
+        rememberSession,
         key: derived.key,
       });
     } catch (err) {
@@ -413,22 +456,43 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
                   </div>
                 </div>
 
+                <label className="flex items-center gap-2.5 text-xs text-[#a1a9b8] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={rememberSession}
+                    onChange={(e) => setRememberSession(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded border-[#262b35] bg-[#0f1115] accent-[#2f9e8f]"
+                  />
+                  <span>Sessiyanı bu cihazda saxla</span>
+                </label>
+
                 {error && (
                   <div
                     role="alert"
-                    className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 px-3.5 py-2.5 text-xs text-[#f2b3b3]"
+                    className="rounded-lg border border-[#d95a5a]/40 bg-[#d95a5a]/10 px-3.5 py-2.5 text-xs text-[#f2b3b3] space-y-1"
                   >
-                    {error}
+                    <p>{error}</p>
+                    {isLockedOut && (
+                      <p className="font-mono tabular-nums text-[#f7d0d0]">
+                        Yenidən cəhd: {formatLockout(lockoutRemainingMs)}
+                      </p>
+                    )}
                   </div>
                 )}
 
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={busy || isLockedOut}
                   className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-xl bg-[#2f9e8f] hover:bg-[#38b2a2] disabled:opacity-60 text-[#0b1412] font-semibold text-sm transition-colors whitespace-nowrap"
                 >
                   <KeyRound className="w-4 h-4" aria-hidden="true" />
-                  <span>{busy ? 'Göndərilir...' : 'Sorğu göndər'}</span>
+                  <span>
+                    {isLockedOut
+                      ? `Bloklanıb (${formatLockout(lockoutRemainingMs)})`
+                      : busy
+                        ? 'Yoxlanılır...'
+                        : 'Sorğu göndər'}
+                  </span>
                 </button>
               </form>
             </div>
@@ -507,10 +571,10 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
                     id="create-password"
                     type={showCreatePassword ? 'text' : 'password'}
                     required
-                    minLength={6}
+                    minLength={MIN_PASSWORD_LENGTH}
                     value={createPassword}
                     onChange={(e) => setCreatePassword(e.target.value)}
-                    placeholder="Ən azı 6 simvol"
+                    placeholder={`Ən azı ${MIN_PASSWORD_LENGTH} simvol`}
                     className="w-full h-11 pl-3.5 pr-10 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors"
                   />
                   <button
@@ -522,6 +586,19 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
                     {showCreatePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+                {createPassword && (
+                  <p
+                    className={`text-[11px] ${
+                      passwordStrength.level === 'strong'
+                        ? 'text-[#38b2a2]'
+                        : passwordStrength.level === 'medium'
+                          ? 'text-[#d98a2b]'
+                          : 'text-[#d95a5a]'
+                    }`}
+                  >
+                    {passwordStrength.label}
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -532,13 +609,23 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
                   id="create-password-confirm"
                   type={showCreatePassword ? 'text' : 'password'}
                   required
-                  minLength={6}
+                  minLength={MIN_PASSWORD_LENGTH}
                   value={createPasswordConfirm}
                   onChange={(e) => setCreatePasswordConfirm(e.target.value)}
                   placeholder="Şifrəni təsdiqləyin"
                   className="w-full h-11 px-3.5 rounded-xl bg-[#0f1115] border border-[#262b35] text-sm text-[#eceff4] placeholder:text-[#4e5666] focus:border-[#2f9e8f] focus:outline-none transition-colors"
                 />
               </div>
+
+              <label className="flex items-center gap-2.5 text-xs text-[#a1a9b8] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={rememberSession}
+                  onChange={(e) => setRememberSession(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-[#262b35] bg-[#0f1115] accent-[#2f9e8f]"
+                />
+                <span>Sessiyanı bu cihazda saxla</span>
+              </label>
 
               {error && (
                 <div

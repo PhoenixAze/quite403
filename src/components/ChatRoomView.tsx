@@ -233,6 +233,16 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
+    // Supabase mode enforces default-deny RLS with token-verified RPCs, so sync every 3s while visible
+    const syncTimer =
+      session.server.mode === 'supabase'
+        ? window.setInterval(() => {
+            if (document.visibilityState === 'visible') {
+              void syncRoomState(false);
+            }
+          }, 3000)
+        : null;
+
     const unsubscribe = subscribeToRoom(
       session.server,
       session.roomId,
@@ -297,6 +307,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
 
     return () => {
       active = false;
+      if (syncTimer !== null) window.clearInterval(syncTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
       unsubscribe();
     };

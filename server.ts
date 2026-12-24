@@ -6,9 +6,17 @@ import { createServer as createViteServer } from 'vite';
 
 const PORT = 3000;
 const TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_ROOMS = 200;
+const MAX_MEMBERS_PER_ROOM = 100;
+const MAX_PENDING_PER_ROOM = 50;
 const MAX_MESSAGES_PER_ROOM = 500;
+const MAX_FILES_PER_ROOM = 100;
 const MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB encrypted blob cap for relay
+const MAX_FAILED_PASSWORD_ATTEMPTS = 5;
+const MAX_GLOBAL_FAILED_ATTEMPTS = 20;
+const PASSWORD_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
 const ROOM_ID_RE = /^\d{10}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 interface RelayRoom {
   id: string;
@@ -68,6 +76,7 @@ interface RelayFile {
 const rooms = new Map<string, RelayRoom>();
 const members = new Map<string, Map<string, RelayMember>>();
 const joinRequests = new Map<string, Map<string, RelayJoinRequest>>();
+const joinAttempts = new Map<string, { failedCount: number; lockedUntil: number | null; updatedAt: number }>();
 const messages = new Map<string, RelayMessage[]>();
 const files = new Map<string, RelayFile>();
 const sseClients = new Map<string, Set<express.Response>>();
@@ -97,6 +106,32 @@ function isValidNick(value: unknown): value is string {
 
 function isNonEmptyString(value: unknown, maxLen = 65536): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= maxLen;
+}
+
+function isSha256Hex(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX_RE.test(value);
+}
+
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function rateLimit(bucket: string, maxRequests: number, windowMs: number): express.RequestHandler {
+  return (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${bucket}:${ip}`;
+    const now = Date.now();
+    const entry = rateBuckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (entry.count >= maxRequests) {
+      res.status(429).json({ error: 'Çox sayda sorğu göndərildi. Bir az sonra yenidən cəhd edin.' });
+      return;
+    }
+    entry.count += 1;
+    next();
+  };
 }
 
 function getBearerToken(req: express.Request): string | null {
@@ -190,23 +225,39 @@ function verifyAdmin(roomId: string, token: string | null): boolean {
   return timingSafeHexEqual(room.adminTokenHash, hash);
 }
 
-// Periodic 24h auto-purge sweep every 60 seconds
+// Periodic 24h auto-purge sweep + rate-limit bucket cleanup every 60 seconds
 const purgeTimer = setInterval(() => {
   purgeExpired();
+  const now = Date.now();
+  for (const [k, v] of rateBuckets.entries()) {
+    if (v.resetAt <= now) rateBuckets.delete(k);
+  }
+  for (const [k, v] of joinAttempts.entries()) {
+    if ((v.lockedUntil !== null && v.lockedUntil <= now) || (v.lockedUntil === null && now - v.updatedAt > PASSWORD_LOCKOUT_MS)) {
+      joinAttempts.delete(k);
+    }
+  }
 }, 60_000);
 purgeTimer.unref();
 
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, mode: 'relay', ttlHours: 24 });
   });
 
-  // Check if a 10-digit room exists (returns only public cryptographic params — never secrets)
-  app.get('/api/relay/rooms/:roomId', (req, res) => {
+  // Check if a 10-digit room exists (never exposes passwordVerifier or encrypted title before password check)
+  app.get('/api/relay/rooms/:roomId', rateLimit('lookup-room', 40, 60_000), (req, res) => {
     const { roomId } = req.params;
     if (!ROOM_ID_RE.test(roomId)) {
       res.status(400).json({ error: 'Qrup ID dəqiq 10 rəqəmdən ibarət olmalıdır.' });
@@ -221,17 +272,14 @@ async function startServer() {
       exists: true,
       room: {
         id: room.id,
-        titleCiphertext: room.titleCiphertext,
-        titleIv: room.titleIv,
         salt: room.salt,
-        passwordVerifier: room.passwordVerifier,
         createdAt: room.createdAt,
       },
     });
   });
 
   // Create a new encrypted group room
-  app.post('/api/relay/rooms', (req, res) => {
+  app.post('/api/relay/rooms', rateLimit('create-room', 10, 60_000), (req, res) => {
     const {
       id,
       titleCiphertext,
@@ -244,6 +292,10 @@ async function startServer() {
       memberTokenHash,
     } = req.body ?? {};
 
+    if (rooms.size >= MAX_ROOMS) {
+      res.status(503).json({ error: 'Serverdə hazırda maksimum qrup limitinə çatılıb.' });
+      return;
+    }
     if (!ROOM_ID_RE.test(String(id ?? ''))) {
       res.status(400).json({ error: 'Qrup ID dəqiq 10 rəqəmdən ibarət olmalıdır.' });
       return;
@@ -256,9 +308,9 @@ async function startServer() {
       !isNonEmptyString(titleCiphertext, 4096) ||
       !isNonEmptyString(titleIv, 256) ||
       !isNonEmptyString(salt, 256) ||
-      !isNonEmptyString(passwordVerifier, 256) ||
-      !isNonEmptyString(adminTokenHash, 128) ||
-      !isNonEmptyString(memberTokenHash, 128) ||
+      !isSha256Hex(passwordVerifier) ||
+      !isSha256Hex(adminTokenHash) ||
+      !isSha256Hex(memberTokenHash) ||
       !isValidSessionId(adminSessionId) ||
       !isValidNick(adminNick)
     ) {
@@ -303,8 +355,8 @@ async function startServer() {
     });
   });
 
-  // Submit a join request (after client verified password locally against verifier hash)
-  app.post('/api/relay/rooms/:roomId/join-requests', (req, res) => {
+  // Submit a join request with brute-force wrong-password lockout (5 per client / 20 per room -> 15 min)
+  app.post('/api/relay/rooms/:roomId/join-requests', rateLimit('join-req', 20, 60_000), (req, res) => {
     const { roomId } = req.params;
     const { sessionId, nick, tokenHash, passwordVerifier } = req.body ?? {};
     const room = rooms.get(roomId);
@@ -312,14 +364,83 @@ async function startServer() {
       res.status(404).json({ error: 'Qrup tapılmadı.' });
       return;
     }
-    if (!isValidSessionId(sessionId) || !isValidNick(nick) || !isNonEmptyString(tokenHash, 128) || !isNonEmptyString(passwordVerifier, 256)) {
+    if (!isValidSessionId(sessionId) || !isValidNick(nick) || !isSha256Hex(tokenHash) || !isSha256Hex(passwordVerifier)) {
       res.status(400).json({ error: 'Sorğu məlumatları düzgün deyil.' });
       return;
     }
-    if (!timingSafeHexEqual(room.passwordVerifier, passwordVerifier)) {
-      res.status(403).json({ error: 'Qrup şifrəsi yanlışdır.' });
+
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const clientKey = `${roomId}:ip:${sha256Hex(ip).slice(0, 24)}`;
+    const globalKey = `${roomId}:__room_global__`;
+    const now = Date.now();
+
+    const clientEntry = joinAttempts.get(clientKey);
+    if (clientEntry?.lockedUntil && clientEntry.lockedUntil > now) {
+      res.status(429).json({
+        error: 'Çox sayda səhv şifrə cəhdi. Bu qrupa qoşulma müvəqqəti bloklanıb.',
+        code: 'locked_out',
+        remainingAttempts: 0,
+        lockedUntil: new Date(clientEntry.lockedUntil).toISOString(),
+      });
       return;
     }
+
+    const globalEntry = joinAttempts.get(globalKey);
+    if (globalEntry?.lockedUntil && globalEntry.lockedUntil > now) {
+      res.status(429).json({
+        error: 'Çox sayda səhv cəhd qeydə alındı. Qrup müvəqqəti olaraq qoruma rejiminə keçirilib.',
+        code: 'locked_out',
+        remainingAttempts: 0,
+        lockedUntil: new Date(globalEntry.lockedUntil).toISOString(),
+      });
+      return;
+    }
+
+    if (!timingSafeHexEqual(room.passwordVerifier, passwordVerifier)) {
+      const prevClient = clientEntry?.lockedUntil && clientEntry.lockedUntil <= now ? 0 : (clientEntry?.failedCount ?? 0);
+      const prevGlobal = globalEntry?.lockedUntil && globalEntry.lockedUntil <= now ? 0 : (globalEntry?.failedCount ?? 0);
+      const nextClient = prevClient + 1;
+      const nextGlobal = prevGlobal + 1;
+      const lockUntilMs =
+        nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS || nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS
+          ? now + PASSWORD_LOCKOUT_MS
+          : null;
+
+      joinAttempts.set(clientKey, {
+        failedCount: nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS ? 0 : nextClient,
+        lockedUntil: nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS ? now + PASSWORD_LOCKOUT_MS : null,
+        updatedAt: now,
+      });
+      joinAttempts.set(globalKey, {
+        failedCount: nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS ? 0 : nextGlobal,
+        lockedUntil: nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS ? now + PASSWORD_LOCKOUT_MS : null,
+        updatedAt: now,
+      });
+
+      if (lockUntilMs) {
+        const isClientLock = nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS;
+        res.status(429).json({
+          error: isClientLock
+            ? 'Ardıcıl 5 səhv şifrə cəhdi. Bu qrupa qoşulma 15 dəqiqə bloklandı.'
+            : 'Çox sayda səhv cəhd qeydə alındı. Qrup 15 dəqiqə qoruma rejiminə keçirildi.',
+          code: 'locked_out',
+          remainingAttempts: 0,
+          lockedUntil: new Date(lockUntilMs).toISOString(),
+        });
+        return;
+      }
+
+      const remainingAttempts = Math.max(0, MAX_FAILED_PASSWORD_ATTEMPTS - nextClient);
+      res.status(403).json({
+        error: `Qrup şifrəsi yanlışdır. Qalan cəhd: ${remainingAttempts}`,
+        code: 'wrong_password',
+        remainingAttempts,
+      });
+      return;
+    }
+
+    // Valid password: reset this caller's failed attempt counter
+    joinAttempts.delete(clientKey);
 
     const reqMap = joinRequests.get(roomId) ?? new Map<string, RelayJoinRequest>();
     joinRequests.set(roomId, reqMap);
@@ -331,7 +452,12 @@ async function startServer() {
       }
     }
 
-    const now = Date.now();
+    const pendingCount = Array.from(reqMap.values()).filter((r) => r.status === 'pending').length;
+    if (pendingCount >= MAX_PENDING_PER_ROOM) {
+      res.status(429).json({ error: 'Bu qrupda hazırda çox sayda gözləyən sorğu var.' });
+      return;
+    }
+
     const request: RelayJoinRequest = {
       id: crypto.randomUUID(),
       roomId,
@@ -354,7 +480,16 @@ async function startServer() {
       expiresAt: request.expiresAt,
     };
     broadcastRoom(roomId, 'join_request:created', publicReq);
-    res.status(201).json({ request: publicReq });
+    res.status(201).json({
+      request: publicReq,
+      room: {
+        id: room.id,
+        titleCiphertext: room.titleCiphertext,
+        titleIv: room.titleIv,
+        salt: room.salt,
+        createdAt: room.createdAt,
+      },
+    });
   });
 
   // Poll/check join request status for the requesting client
@@ -436,6 +571,10 @@ async function startServer() {
     if (decision === 'approved') {
       const roomMembers = members.get(roomId) ?? new Map<string, RelayMember>();
       members.set(roomId, roomMembers);
+      if (roomMembers.size >= MAX_MEMBERS_PER_ROOM && !roomMembers.has(request.sessionId)) {
+        res.status(400).json({ error: 'Qrup üzv limiti (100) dolub.' });
+        return;
+      }
       const member: RelayMember = {
         sessionId: request.sessionId,
         nick: request.nick,
@@ -522,7 +661,7 @@ async function startServer() {
   });
 
   // Post encrypted message (strictly ciphertext + IV)
-  app.post('/api/relay/rooms/:roomId/messages', (req, res) => {
+  app.post('/api/relay/rooms/:roomId/messages', rateLimit('send-msg', 60, 60_000), (req, res) => {
     const { roomId } = req.params;
     if (!rooms.has(roomId)) {
       res.status(404).json({ error: 'Qrup tapılmadı və ya silinib.' });
@@ -543,6 +682,15 @@ async function startServer() {
       res.status(400).json({ error: 'Şifrəli mesaj məlumatı düzgün deyil.' });
       return;
     }
+    let verifiedFileId: string | null = null;
+    if (typeof fileId === 'string' && fileId.length > 0) {
+      const f = files.get(fileId);
+      if (!f || f.roomId !== roomId || Date.parse(f.expiresAt) <= Date.now()) {
+        res.status(400).json({ error: 'Bu fayl qrupa aid deyil və ya vaxtı bitib.' });
+        return;
+      }
+      verifiedFileId = fileId;
+    }
     const now = Date.now();
     const msg: RelayMessage = {
       id: crypto.randomUUID(),
@@ -551,7 +699,7 @@ async function startServer() {
       messageType,
       ciphertext,
       iv,
-      fileId: typeof fileId === 'string' && fileId.length <= 120 ? fileId : null,
+      fileId: verifiedFileId,
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + TTL_MS).toISOString(),
     };
@@ -598,11 +746,23 @@ async function startServer() {
   });
 
   // Upload encrypted file blob (max 5 MB)
-  app.post('/api/relay/rooms/:roomId/files', (req, res) => {
+  app.post('/api/relay/rooms/:roomId/files', rateLimit('upload-file', 15, 60_000), (req, res) => {
     const { roomId } = req.params;
+    if (!rooms.has(roomId)) {
+      res.status(404).json({ error: 'Qrup tapılmadı və ya silinib.' });
+      return;
+    }
     const token = getBearerToken(req);
     if (!verifyMember(roomId, token)) {
       res.status(403).json({ error: 'Fayl göndərmək üçün admin təsdiqi tələb olunur.' });
+      return;
+    }
+    let roomFileCount = 0;
+    for (const f of files.values()) {
+      if (f.roomId === roomId) roomFileCount += 1;
+    }
+    if (roomFileCount >= MAX_FILES_PER_ROOM) {
+      res.status(429).json({ error: 'Bu qrupda aktiv fayl limiti (100) dolub.' });
       return;
     }
     const { encryptedData, iv, metaCiphertext, metaIv, sizeBytes } = req.body ?? {};
@@ -677,6 +837,10 @@ async function startServer() {
     members.delete(roomId);
     joinRequests.delete(roomId);
     messages.delete(roomId);
+    const attemptPrefix = `${roomId}:`;
+    for (const attemptKey of joinAttempts.keys()) {
+      if (attemptKey.startsWith(attemptPrefix)) joinAttempts.delete(attemptKey);
+    }
     for (const [fId, f] of files.entries()) {
       if (f.roomId === roomId) files.delete(fId);
     }

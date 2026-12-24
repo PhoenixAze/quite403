@@ -41,7 +41,11 @@ export default function App() {
 
   const handleJoinedPending = useCallback((pending: PendingSession) => {
     setExitBanner(null);
-    void savePendingSession(pending);
+    if (pending.rememberSession !== false) {
+      void savePendingSession(pending);
+    } else {
+      clearSavedSession();
+    }
     setScreen({ kind: 'waiting', pending });
   }, []);
 
@@ -55,6 +59,7 @@ export default function App() {
       memberToken: string;
       adminToken: string;
       fingerprint: string;
+      rememberSession: boolean;
       key: CryptoKey;
     }) => {
       setExitBanner(null);
@@ -72,7 +77,11 @@ export default function App() {
         salt: data.room.salt,
         createdAt: data.room.createdAt,
       };
-      void saveActiveSession(session);
+      if (data.rememberSession) {
+        void saveActiveSession(session);
+      } else {
+        clearSavedSession();
+      }
       setScreen({ kind: 'chat', session });
     },
     []
@@ -93,7 +102,11 @@ export default function App() {
       salt: pending.room.salt,
       createdAt: pending.room.createdAt,
     };
-    void saveActiveSession(session);
+    if (pending.rememberSession !== false) {
+      void saveActiveSession(session);
+    } else {
+      clearSavedSession();
+    }
     setScreen({ kind: 'chat', session });
   }, []);
 

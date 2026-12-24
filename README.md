@@ -6,10 +6,12 @@ Linux üçün anonim, ucdan-uca şifrələnmiş (**E2E AES-256-GCM**) qrup mesaj
 
 ## Əsas Xüsusiyyətlər
 
-- **Ucdan-uca şifrələmə (E2E):** Şifrədən cihazda `PBKDF2` (120 000 dövr, SHA-256) ilə `AES-256-GCM` açarı çıxarılır. Server heç vaxt açıq mətni və ya şifrəni görmür.
-- **10 rəqəmli anonim qruplar:** Qoşulmaq üçün sadəcə **qrup ID**, **nick** və **qrup şifrəsi** lazımdır.
+- **Ucdan-uca şifrələmə (E2E):** Şifrədən cihazda `PBKDF2` (310 000 dövr, SHA-256) ilə `AES-256-GCM` açarı çıxarılır. Server heç vaxt açıq mətni və ya şifrəni görmür.
+- **10 rəqəmli anonim qruplar:** Qoşulmaq üçün sadəcə **qrup ID**, **nick** və **qrup şifrəsi** (ən azı 10 simvol) lazımdır.
 - **Admin təsdiqi:** Qrup şifrəsi doğru olsa belə, admin icazə vermədən heç kim söhbətə daxil ola bilmir.
-- **Sessiyanın yadda saxlanması:** Qrup yaratdıqda və ya qoşulma sorğusu göndərdikdə proqramı bağlayıb yenidən açsanız, birbaşa aktiv söhbətə və ya gözləmə otağına qayıdırsınız. **Çıx və açarı sil** (və ya **Ləğv et və çıx**) seçildikdə sessiya cihazdan dərhal silinir.
+- **Brute-force qorunması:** Qrup axtarışı zamanı `password_verifier` və şifrəli başlıq qaytarılmır (offline təxmin mümkün deyil); ardıcıl **5 səhv şifrə cəhdindən** (qrup üzrə 20) sonra qoşulma **15 dəqiqə** müvəqqəti bloklanır.
+- **Qorunan verilənlər bazası girişi:** Bütün cədvəllərə birbaşa `anon` giriş bağlıdır; bütün sorğular yalnız token və şifrə yoxlayan RPC funksiyaları ilə icra olunur.
+- **Sessiyanın yadda saxlanması (istəyə bağlı):** Girişdə **Sessiyanı bu cihazda saxla** seçili olduqda proqramı bağlayıb yenidən açdıqda söhbət bərpa olunur. Söndürdükdə açar yalnız RAM-da qalır. **Çıx və açarı sil** seçildikdə sessiya cihazdan dərhal silinir.
 - **Şifrəli fayl paylaşımı:** Fayllar göndərilməzdən əvvəl cihazda şifrələnir, endirildikdə cihazda açılır (`~/Downloads`).
 - **24 saatlıq avtomatik silinmə:** Vaxtı bitmiş mesaj, fayl və sorğular həm müştəri tərəfində gizlədilir, həm də bazadan silinir.
 - **Yerli Linux pəncərəsi:** `.deb` / `.rpm` paketi lokal server açmır — birbaşa GTK3 / WebKit2 pəncərəsində (`quite://app/`) işləyir.
@@ -59,7 +61,7 @@ sudo dnf remove quite
 
 ## İstifadə Qaydası
 
-1. **Qrup yarat:** `Qrup yarat` bölməsində 10 rəqəmli ID, admin nick, istəyə bağlı qrup adı və şifrə (ən azı 6 simvol) təyin edin.
+1. **Qrup yarat:** `Qrup yarat` bölməsində 10 rəqəmli ID, admin nick, istəyə bağlı qrup adı və güclü şifrə (ən azı 10 simvol) təyin edin.
 2. **Qrupa qoşul:** `Qrupa qoşul` bölməsində 10 rəqəmli ID-ni daxil edin, nick və qrup şifrəsini yazıb sorğu göndərin.
 3. **Təsdiq:** Admin yan paneldəki **Gözləyən sorğular** bölməsindən **İcazə ver** və ya **Rədd et** seçir.
 4. **Çıxış:** Qrupdan tam çıxmaq və cihazdakı şifrə açarını silmək üçün **Çıx və açarı sil** düyməsini sıxın.

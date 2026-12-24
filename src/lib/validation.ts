@@ -46,14 +46,37 @@ export function validateNick(raw: string): { valid: boolean; cleaned: string; er
   return { valid: true, cleaned };
 }
 
+export const MIN_PASSWORD_LENGTH = 10;
+
 export function validatePassword(raw: string): { valid: boolean; error?: string } {
-  if (raw.length < 6) {
-    return { valid: false, error: 'Şifrə ən azı 6 simvol olmalıdır.' };
+  if (raw.length < MIN_PASSWORD_LENGTH) {
+    return { valid: false, error: `Şifrə ən azı ${MIN_PASSWORD_LENGTH} simvol olmalıdır.` };
   }
   if (raw.length > 128) {
     return { valid: false, error: 'Şifrə ən çox 128 simvol ola bilər.' };
   }
   return { valid: true };
+}
+
+export function getPasswordStrength(raw: string): {
+  level: 'weak' | 'medium' | 'strong';
+  label: string;
+} {
+  if (!raw) return { level: 'weak', label: '' };
+  let score = 0;
+  if (raw.length >= 10) score += 1;
+  if (raw.length >= 14) score += 1;
+  if (/[a-z]/.test(raw) && /[A-Z]/.test(raw)) score += 1;
+  if (/\d/.test(raw)) score += 1;
+  if (/[^a-zA-Z0-9]/.test(raw)) score += 1;
+
+  if (score >= 4 && raw.length >= 12) {
+    return { level: 'strong', label: 'Güclü şifrə' };
+  }
+  if (score >= 2 && raw.length >= 10) {
+    return { level: 'medium', label: 'Orta şifrə' };
+  }
+  return { level: 'weak', label: 'Zəif şifrə — daha uzun və qarışıq seçin' };
 }
 
 export function isSupabaseUrl(url: string): boolean {

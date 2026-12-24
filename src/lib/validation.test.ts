@@ -4,6 +4,7 @@ import {
   formatBytes,
   formatRoomId,
   generateRoomId,
+  getPasswordStrength,
   isSafeHttpUrl,
   normalizeServerUrl,
   sanitizeFileName,
@@ -51,7 +52,11 @@ test('validateNick and validatePassword enforce boundaries', () => {
   assert.equal(validateNick('  Qonaq  ').cleaned, 'Qonaq');
   assert.equal(validateNick('x'.repeat(25)).valid, false);
   assert.equal(validatePassword('12345').valid, false);
+  assert.equal(validatePassword('123456789').valid, false);
   assert.equal(validatePassword('gizli-sifre-2026').valid, true);
+  assert.equal(getPasswordStrength('123456').level, 'weak');
+  assert.equal(getPasswordStrength('salam12345').level, 'medium');
+  assert.equal(getPasswordStrength('Gizli!Qrup#2026').level, 'strong');
 });
 
 test('sanitizeFileName removes path traversal and control chars', () => {
