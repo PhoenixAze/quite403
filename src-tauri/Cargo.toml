@@ -1,0 +1,16 @@
+[package]
+name = "quite"
+version = "1.0.0"
+description = "Anonim, ucdan-uca şifrələnmiş (E2E) qrup mesajlaşma proqramı"
+authors = ["PhoenixAze"]
+edition = "2021"
+
+[lib]
+name = "quite_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }

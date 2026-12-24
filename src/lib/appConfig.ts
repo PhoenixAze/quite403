@@ -24,9 +24,16 @@ export function resolveAppServerConfig(): { config: ServerConfig | null; error?:
     };
   }
 
-  // Web preview fallback when .env is not configured yet (never used inside quite:// desktop app)
+  const isTauri =
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'tauri:' ||
+      window.location.hostname === 'tauri.localhost' ||
+      window.location.hostname.endsWith('.tauri.localhost'));
+
+  // Web preview fallback when .env is not configured yet (never used inside desktop/mobile apps)
   if (
     typeof window !== 'undefined' &&
+    !isTauri &&
     (window.location.protocol === 'http:' || window.location.protocol === 'https:')
   ) {
     return {
@@ -40,6 +47,6 @@ export function resolveAppServerConfig(): { config: ServerConfig | null; error?:
   return {
     config: null,
     error:
-      'Supabase bağlantısı qurulmayıb. layihə qovluğunda .env faylına VITE_SUPABASE_URL və VITE_SUPABASE_ANON_KEY yazıb "bash install.sh" yenidən icra edin.',
+      'Supabase bağlantısı qurulmayıb. .env faylına VITE_SUPABASE_URL və VITE_SUPABASE_ANON_KEY əlavə edib tətbiqi yenidən yığın.',
   };
 }

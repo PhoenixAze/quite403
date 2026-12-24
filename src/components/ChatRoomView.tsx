@@ -749,7 +749,7 @@ export function ChatRoomView({ session, onExit }: ChatRoomViewProps) {
   );
 
   return (
-    <div className="h-screen bg-[#0f1115] text-[#eceff4] flex overflow-hidden">
+    <div className="h-dvh bg-[#0f1115] text-[#eceff4] flex overflow-hidden">
       {/* Desktop sidebar */}
       <aside className="hidden lg:block w-[292px] border-r border-[#262b35] shrink-0 h-full">
         {sidebarContent}

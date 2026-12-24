@@ -9,7 +9,12 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "tauri": "npx --yes @tauri-apps/cli@^2",
+    "tauri:dev": "npx --yes @tauri-apps/cli@^2 dev",
+    "tauri:build": "npx --yes @tauri-apps/cli@^2 build",
+    "tauri:android:init": "npx --yes @tauri-apps/cli@^2 android init",
+    "tauri:android:build": "npx --yes @tauri-apps/cli@^2 android build --apk"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

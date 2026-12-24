@@ -120,7 +120,27 @@ git tag v1.0.1
 git push origin v1.0.1
 ```
 
-GitHub Actions avtomatik olaraq `.deb` və `.rpm` paketlərini yığıb **Releases** bölməsinə yükləyəcək.
+GitHub Actions avtomatik olaraq `.deb`, `.rpm`, Windows (`.exe` / `.msi`) və Android (`.apk`) paketlərini yığıb **Releases** bölməsinə yükləyəcək.
+
+### Windows & Android (Tauri v2)
+
+Layihəyə **Tauri v2** konfiqurasiyası (`src-tauri/`) və GitHub Actions iş axını (`.github/workflows/release-tauri.yml`) əlavə olunub:
+
+- **Windows:** `v*` tag-ı göndərdikdə (və ya Actions → `Build Quite Windows & Android` → **Run workflow**) `quite-*.exe` (NSIS) və `quite-*.msi` quraşdırıcıları yığılır.
+- **Android:** `quite-*-android-arm64.apk` faylı yığılır.
+  - İmzalama açarları (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) əlavə edilməyibsə, birbaşa telefona yükləmək üçün **debug-signed** APK yaradılır.
+  - İstehsal (production) buraxılışı üçün öz keystore faylınızı base64 formatında GitHub Secrets-ə əlavə edin.
+
+Lokal olaraq yığmaq üçün (Rust + Node 22 tələb olunur):
+
+```bash
+# Windows (Windows maşında)
+npm run tauri:build
+
+# Android (Android SDK + NDK tələb olunur)
+npm run tauri:android:init
+npm run tauri:android:build
+```
 
 ---
 
