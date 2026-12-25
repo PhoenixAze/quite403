@@ -84,15 +84,13 @@ jobs:
           name: quite-windows
           path: release-win/*
 
-      - name: Publish Windows assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-win/*
-
   build-android:
     name: Android (APK)
     runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: "27.2.12479018"
+      BASELINE_SDK: "36"
+      BASELINE_BUILD_TOOLS: "36.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -102,13 +100,13 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Setup Java 17
+      - name: Setup Java 21 (compatible with Gradle 8.5+ and Gradle 9.x / AGP 8–9)
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
-          java-version: "17"
+          java-version: "21"
 
-      - name: Setup Android SDK platforms, build-tools, and NDK
+      - name: Setup Android SDK, build-tools, and NDK
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -125,21 +123,23 @@ jobs:
           CMDLINE_BIN="$(dirname "$SDKMANAGER")"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
           echo "${CMDLINE_BIN}" >> "$GITHUB_PATH"
           echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
+
           set +o pipefail
           yes | "${SDKMANAGER}" --licenses >/dev/null || true
           set -o pipefail
-          NDK_VERSION="27.2.12479018"
+
           "${SDKMANAGER}" --install \
             "platform-tools" \
-            "platforms;android-35" \
-            "platforms;android-36" \
-            "build-tools;35.0.0" \
-            "build-tools;36.0.0" \
+            "platforms;android-${BASELINE_SDK}" \
+            "build-tools;${BASELINE_BUILD_TOOLS}" \
             "ndk;${NDK_VERSION}"
-          echo "NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+          # Verify NDK toolchain exists cleanly
+          test -f "${SDK_ROOT}/ndk/${NDK_VERSION}/source.properties"
 
       - name: Setup Rust stable with Android target
         uses: dtolnay/rust-toolchain@stable
@@ -163,6 +163,7 @@ jobs:
 
       - name: Sync version from git tag
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
@@ -179,24 +180,102 @@ jobs:
       - name: Install npm dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Initialize Tauri Android project and icons
+      - name: Initialize Tauri Android project, align SDK/NDK, and generate icons
         run: |
           set -euo pipefail
           npx --yes @tauri-apps/cli@^2 android init --ci
+
           if [ -f src-tauri/gen/android/gradlew ]; then
             chmod +x src-tauri/gen/android/gradlew
           fi
-          if [ -f src-tauri/gen/android/app/build.gradle.kts ]; then
-            COMPILE_SDK=$(grep -oE 'compileSdk\s*=\s*[0-9]+' src-tauri/gen/android/app/build.gradle.kts | grep -oE '[0-9]+' | head -n 1 || true)
-            if [ -n "${COMPILE_SDK}" ] && [ ! -d "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}" ]; then
-              echo "Installing required Android platform android-${COMPILE_SDK} and matching build-tools..."
-              sdkmanager --install "platforms;android-${COMPILE_SDK}" "build-tools;${COMPILE_SDK}.0.0"
-            fi
+
+          # Ensure Gradle always finds Android SDK
+          printf 'sdk.dir=%s\n' "${ANDROID_HOME}" > src-tauri/gen/android/local.properties
+
+          GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
+          GRADLE_PROPS="src-tauri/gen/android/gradle.properties"
+
+          if [ -f "$GRADLE_FILE" ]; then
+            # Detect compileSdk across compileSdk = N, compileSdkVersion(N), or release(N)
+            COMPILE_SDK=$(node -e "
+              const fs = require('fs');
+              const s = fs.readFileSync(process.argv[1], 'utf8');
+              const m = s.match(/compileSdk\s*=\s*(\d+)/)
+                || s.match(/compileSdkVersion\s*\(\s*(\d+)\s*\)/)
+                || s.match(/release\s*\(\s*(\d+)\s*\)/);
+              if (m) console.log(m[1]);
+            " "$GRADLE_FILE")
+
             echo "Detected compileSdk=${COMPILE_SDK:-unknown}"
+
+            RESOLVED_SDK="${COMPILE_SDK:-$BASELINE_SDK}"
+            if [ -n "$COMPILE_SDK" ] && [ ! -d "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}" ]; then
+              if sdkmanager --install "platforms;android-${COMPILE_SDK}" 2>/dev/null; then
+                echo "Installed platforms;android-${COMPILE_SDK}"
+              elif sdkmanager --install "platforms;android-${COMPILE_SDK}.0" 2>/dev/null && [ -d "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}.0" ]; then
+                echo "Installed platforms;android-${COMPILE_SDK}.0; linking android-${COMPILE_SDK} -> android-${COMPILE_SDK}.0"
+                ln -sfn "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}.0" "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}"
+              else
+                echo "Neither android-${COMPILE_SDK} nor android-${COMPILE_SDK}.0 is available; falling back to SDK ${BASELINE_SDK}"
+                RESOLVED_SDK="$BASELINE_SDK"
+                node -e "
+                  const fs = require('fs');
+                  const p = process.argv[1];
+                  const fb = process.argv[2];
+                  let s = fs.readFileSync(p, 'utf8');
+                  s = s.replace(/(compileSdk\s*=\s*)\d+/g, '\$1' + fb);
+                  s = s.replace(/(compileSdkVersion\s*\(\s*)\d+(\s*\))/g, '\$1' + fb + '\$2');
+                  s = s.replace(/(targetSdk\s*=\s*)\d+/g, '\$1' + fb);
+                  s = s.replace(/(targetSdkVersion\s*\(\s*)\d+(\s*\))/g, '\$1' + fb + '\$2');
+                  s = s.replace(/(release\s*\(\s*)\d+(\s*\))/g, '\$1' + fb + '\$2');
+                  fs.writeFileSync(p, s);
+                " "$GRADLE_FILE" "$RESOLVED_SDK"
+              fi
+            fi
+
+            # Try installing matching build-tools if newer than baseline (non-fatal; baseline 36.0.0 stays available)
+            if [ -n "$COMPILE_SDK" ] && [ "$RESOLVED_SDK" = "$COMPILE_SDK" ] && [ ! -d "${ANDROID_HOME}/build-tools/${COMPILE_SDK}.0.0" ]; then
+              sdkmanager --install "build-tools;${COMPILE_SDK}.0.0" 2>/dev/null || echo "build-tools;${COMPILE_SDK}.0.0 unavailable; keeping ${BASELINE_BUILD_TOOLS}"
+            fi
+
+            # Pin ndkVersion in app/build.gradle.kts to the exact installed NDK so Gradle never tries downloading another
+            node -e "
+              const fs = require('fs');
+              const p = process.argv[1];
+              const ndk = process.argv[2];
+              const bt = process.argv[3];
+              const resolvedSdk = process.argv[4];
+              let s = fs.readFileSync(p, 'utf8');
+              if (/ndkVersion\s*=/.test(s)) {
+                s = s.replace(/ndkVersion\s*=\s*\"[^\"]+\"/, 'ndkVersion = \"' + ndk + '\"');
+              } else {
+                s = s.replace(/android\s*\{/, 'android {\n    ndkVersion = \"' + ndk + '\"');
+              }
+              if (/buildToolsVersion\s*=\s*\"(\d+)\./.test(s)) {
+                const m = s.match(/buildToolsVersion\s*=\s*\"([^\"]+)\"/);
+                if (m && !fs.existsSync(process.env.ANDROID_HOME + '/build-tools/' + m[1])) {
+                  s = s.replace(/buildToolsVersion\s*=\s*\"[^\"]+\"/, 'buildToolsVersion = \"' + bt + '\"');
+                }
+              }
+              fs.writeFileSync(p, s);
+            " "$GRADLE_FILE" "$NDK_VERSION" "$BASELINE_BUILD_TOOLS" "$RESOLVED_SDK"
+
+            # Avoid hard AGP compileSdk warning failures
+            if [ -f "$GRADLE_PROPS" ] && ! grep -q "android.suppressUnsupportedCompileSdk" "$GRADLE_PROPS"; then
+              echo "android.suppressUnsupportedCompileSdk=${RESOLVED_SDK}" >> "$GRADLE_PROPS"
+            fi
+
+            echo "=== Android toolchain summary ==="
+            java -version 2>&1 || true
+            ls -1 "${ANDROID_HOME}/platforms" || true
+            ls -1 "${ANDROID_HOME}/build-tools" || true
+            grep -E 'compileSdk|targetSdk|ndkVersion|buildToolsVersion' "$GRADLE_FILE" || true
+            cat src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties 2>/dev/null || true
           fi
+
           npx --yes @tauri-apps/cli@^2 icon src-tauri/icons/icon.png
 
-      - name: Build Android APK
+      - name: Build, align, sign, and verify Android APK
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
@@ -206,20 +285,38 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP/quite-release.jks" "$RUNNER_TEMP/aligned.apk"' EXIT
           mkdir -p release-android
           VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")
+          BUILD_TOOLS=$(ls -d "${ANDROID_HOME}"/build-tools/* | sort -V | tail -n 1)
+
+          pick_apk() {
+            local dir="$1"
+            local kind="$2"
+            local candidates
+            candidates=$(find "$dir" -type f -name "*.apk" ! -name "*androidTest*" | sort)
+            local preferred
+            preferred=$(echo "$candidates" | grep -E "(arm64|universal).*${kind}|${kind}.*(arm64|universal)" | head -n 1 || true)
+            if [ -n "$preferred" ]; then
+              echo "$preferred"
+            else
+              echo "$candidates" | grep -i "$kind" | head -n 1 || echo "$candidates" | head -n 1 || true
+            fi
+          }
+
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "Building release APK (custom keystore signing)..."
             npx --yes @tauri-apps/cli@^2 android build --apk --target aarch64
-            UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort | head -n 1 || true)
-            if [ -z "$UNSIGNED_APK" ]; then
-              echo "ERROR: Built APK file not found."
-              find src-tauri/gen/android/app/build/outputs -maxdepth 4 || true
+            UNSIGNED_APK=$(pick_apk "src-tauri/gen/android/app/build/outputs/apk" "release")
+            if [ -z "$UNSIGNED_APK" ] || [ ! -s "$UNSIGNED_APK" ]; then
+              echo "ERROR: Built release APK file not found."
+              find src-tauri/gen/android/app/build/outputs -maxdepth 5 || true
               exit 1
             fi
+            echo "Found APK: $UNSIGNED_APK"
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/quite-release.jks"
-            BUILD_TOOLS=$(ls -d "${ANDROID_HOME}"/build-tools/* | sort -V | tail -n 1)
             OUT_APK="release-android/quite-${VERSION}-android-arm64.apk"
-            "$BUILD_TOOLS/zipalign" -f 4 "$UNSIGNED_APK" "$RUNNER_TEMP/aligned.apk"
+            "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/aligned.apk"
             KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
             "$BUILD_TOOLS/apksigner" sign \
               --ks "$RUNNER_TEMP/quite-release.jks" \
@@ -228,18 +325,23 @@ jobs:
               --key-pass "env:KEY_PASS" \
               --out "$OUT_APK" \
               "$RUNNER_TEMP/aligned.apk"
-            rm -f "$RUNNER_TEMP/quite-release.jks" "$RUNNER_TEMP/aligned.apk"
           else
-            # No signing keystore configured: build debug-signed APK so it can be installed directly
+            echo "No keystore secrets configured; building installable debug-signed APK..."
             npx --yes @tauri-apps/cli@^2 android build --debug --apk --target aarch64
-            DEBUG_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort | head -n 1 || true)
-            if [ -z "$DEBUG_APK" ]; then
+            DEBUG_APK=$(pick_apk "src-tauri/gen/android/app/build/outputs/apk" "debug")
+            if [ -z "$DEBUG_APK" ] || [ ! -s "$DEBUG_APK" ]; then
               echo "ERROR: Built debug APK file not found."
-              find src-tauri/gen/android/app/build/outputs -maxdepth 4 || true
+              find src-tauri/gen/android/app/build/outputs -maxdepth 5 || true
               exit 1
             fi
-            cp "$DEBUG_APK" "release-android/quite-${VERSION}-android-arm64-debug.apk"
+            OUT_APK="release-android/quite-${VERSION}-android-arm64-debug.apk"
+            cp "$DEBUG_APK" "$OUT_APK"
           fi
+
+          # Verify APK exists, is non-empty, and has a valid installable signature
+          test -s "$OUT_APK"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
+
           cd release-android
           sha256sum *.apk > SHA256SUMS-android.txt
           ls -lh
@@ -251,9 +353,23 @@ jobs:
           name: quite-android
           path: release-android/*
 
-      - name: Publish Android assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-android]
+    if: always() && startsWith(github.ref, 'refs/tags/') && (needs.build-windows.result == 'success' || needs.build-android.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Publish assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release-android/*
+          files: release-assets/*
           fail_on_unmatched_files: true
