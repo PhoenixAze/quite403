@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect width="128" height="128" rx="24" fill="#000000"/>
+  <text
+    x="64"
+    y="74"
+    text-anchor="middle"
+    fill="#ffffff"
+    font-family="'JetBrains Mono', 'Manrope', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif"
+    font-size="38"
+    font-weight="700"
+    letter-spacing="-1"
+  >q403</text>
+</svg>

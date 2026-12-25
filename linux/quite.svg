@@ -1,8 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <rect width="128" height="128" rx="28" fill="#0f1115"/>
-  <rect x="6" y="6" width="116" height="116" rx="24" fill="none" stroke="#242934" stroke-width="2"/>
-  <path d="M64 22L32 35v28c0 21.5 13.7 41.2 32 47 18.3-5.8 32-25.5 32-47V35L64 22z" fill="#15181e" stroke="#2f9e8f" stroke-width="5" stroke-linejoin="round"/>
-  <rect x="51" y="59" width="26" height="21" rx="5" fill="#2f9e8f"/>
-  <path d="M56 59v-7a8 8 0 0 1 16 0v7" fill="none" stroke="#2f9e8f" stroke-width="5" stroke-linecap="round"/>
-  <circle cx="64" cy="69" r="3" fill="#0f1115"/>
+  <rect width="128" height="128" rx="26" fill="#000000"/>
+  <text
+    x="64"
+    y="74"
+    text-anchor="middle"
+    fill="#ffffff"
+    font-family="'JetBrains Mono', 'Manrope', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif"
+    font-size="38"
+    font-weight="700"
+    letter-spacing="-1"
+  >q403</text>
 </svg>
