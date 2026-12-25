@@ -31,6 +31,12 @@ import { ReadmeModal } from './ReadmeModal';
 export type EntryMode = 'join-lookup' | 'join-auth' | 'create';
 
 interface EntryViewProps {
+  initialReadmeAcknowledged?: boolean;
+  hasOpenRooms?: boolean;
+  existingRoomIds?: string[];
+  onReadmeAcknowledged?: () => void;
+  onCancel?: () => void;
+  onOpenExistingRoom?: (roomId: string) => void;
   onJoinedPending: (data: {
     server: ServerConfig;
     room: PublicRoomRecord;
@@ -58,9 +64,18 @@ interface EntryViewProps {
   }) => void;
 }
 
-export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
+export function EntryView({
+  initialReadmeAcknowledged = false,
+  hasOpenRooms = false,
+  existingRoomIds = [],
+  onReadmeAcknowledged,
+  onCancel,
+  onOpenExistingRoom,
+  onJoinedPending,
+  onRoomCreated,
+}: EntryViewProps) {
   const [mode, setMode] = useState<EntryMode>('join-lookup');
-  const [hasReadReadme, setHasReadReadme] = useState(false);
+  const [hasReadReadme, setHasReadReadme] = useState(initialReadmeAcknowledged);
   const [readmeOpen, setReadmeOpen] = useState(false);
 
   // Join flow state (Group ID -> Nick + Password -> Admin Approval)
@@ -139,11 +154,20 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
       return;
     }
 
+    if (existingRoomIds.includes(idCheck.cleaned)) {
+      onOpenExistingRoom?.(idCheck.cleaned);
+      return;
+    }
+
     setBusy(true);
     try {
       const room = await lookupRoom(resolved.config, idCheck.cleaned);
       if (!room) {
         setError('No group found with this ID.');
+        return;
+      }
+      if (room.allowJoins === false) {
+        setError('The admin has temporarily paused new joins for this group.');
         return;
       }
       setFoundServer(resolved.config);
@@ -303,7 +327,7 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
     'w-full h-11 px-3.5 rounded-md bg-[#0c0c0e] border border-[#26262e] text-sm text-[#ededef] placeholder:text-[#55555e] focus:border-[#6c6c76] focus:outline-none disabled:cursor-not-allowed transition-colors';
 
   return (
-    <div className="min-h-screen bg-[#0c0c0e] text-[#ededef] grid lg:grid-cols-[1.08fr_0.92fr]">
+    <div className="min-h-full bg-[#0c0c0e] text-[#ededef] grid lg:grid-cols-[1.08fr_0.92fr]">
       {/* Left editorial column */}
       <section className="hidden lg:flex flex-col justify-between px-12 xl:px-16 py-10 border-r border-[#232329] bg-[#0c0c0e]">
         <header>
@@ -348,12 +372,23 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
       </section>
 
       {/* Right entry workspace */}
-      <main className="min-h-screen lg:min-h-0 flex flex-col justify-between bg-[#111114] px-6 sm:px-10 py-8 lg:py-10">
+      <main className="min-h-full lg:min-h-0 flex flex-col justify-between bg-[#111114] px-6 sm:px-10 py-8 lg:py-10">
         <header className="flex items-center justify-between gap-4">
-          <span className="lg:hidden text-lg font-semibold tracking-tight text-[#ededef] select-none">
-            Quite
-          </span>
-          <div className="hidden lg:block" aria-hidden="true" />
+          <div className="flex items-center gap-3">
+            <span className="lg:hidden text-lg font-semibold tracking-tight text-[#ededef] select-none">
+              Quite
+            </span>
+            {hasOpenRooms && onCancel && (
+              <button
+                type="button"
+                onClick={onCancel}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#9a9aa4] hover:text-[#ededef] transition-colors whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                Back to groups
+              </button>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => setReadmeOpen(true)}
@@ -563,7 +598,7 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
                       onChange={(e) => setRememberSession(e.target.checked)}
                       className="w-3.5 h-3.5 rounded border-[#2a2a32] bg-[#0c0c0e] accent-[#ededef]"
                     />
-                    <span>Remember session on this device</span>
+                    <span>Remember session on this device (off = RAM only, clears on close)</span>
                   </label>
 
                   {error && (
@@ -731,7 +766,7 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
                     onChange={(e) => setRememberSession(e.target.checked)}
                     className="w-3.5 h-3.5 rounded border-[#2a2a32] bg-[#0c0c0e] accent-[#ededef]"
                   />
-                  <span>Remember session on this device</span>
+                  <span>Remember session on this device (off = RAM only, clears on close)</span>
                 </label>
 
                 {error && (
@@ -774,6 +809,7 @@ export function EntryView({ onJoinedPending, onRoomCreated }: EntryViewProps) {
         acknowledged={hasReadReadme}
         onAcknowledge={() => {
           setHasReadReadme(true);
+          onReadmeAcknowledged?.();
           setReadmeOpen(false);
         }}
         onClose={() => setReadmeOpen(false)}

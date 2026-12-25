@@ -14,11 +14,11 @@
       {
         "label": "main",
         "title": "Quite",
-        "width": 1120,
-        "height": 740,
-        "minWidth": 360,
-        "minHeight": 560,
-        "backgroundColor": "#0f1115"
+        "width": 1280,
+        "height": 800,
+        "minWidth": 420,
+        "minHeight": 580,
+        "backgroundColor": "#0c0c0e"
       }
     ],
     "security": {

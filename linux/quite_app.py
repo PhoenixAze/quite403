@@ -256,7 +256,7 @@ def main() -> None:
     webview.set_settings(settings)
 
     bg = Gdk.RGBA()
-    bg.parse("#0f1115")
+    bg.parse("#0c0c0e")
     webview.set_background_color(bg)
     webview.connect("decide-policy", _on_decide_policy)
     webview.connect("load-failed", _on_load_failed)

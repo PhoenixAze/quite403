@@ -144,3 +144,87 @@ test('restoreSavedSession clears session when backend URL changes', async () => 
   });
   assert.equal(restored, null);
 });
+
+test('multi-room storage persists and removes groups independently', async () => {
+  installMemoryLocalStorage();
+  const { restoreAllSavedSessions } = await import('./sessionStorage');
+  const salt1 = randomSaltBase64();
+  const salt2 = randomSaltBase64();
+  const d1 = await deriveRoomCrypto('password-room-one', salt1, { extractable: true });
+  const d2 = await deriveRoomCrypto('password-room-two', salt2, { extractable: true });
+
+  await saveActiveSession({
+    server,
+    roomId: '1111111111',
+    roomTitle: 'Room One',
+    role: 'admin',
+    isOwner: true,
+    nick: 'founder',
+    sessionId: 'ses_founder_111',
+    memberToken: 'member-token-1111111111',
+    adminToken: 'admin-token-1111111111',
+    fingerprint: d1.fingerprint,
+    key: d1.key,
+    salt: salt1,
+    passwordVersion: 1,
+    createdAt: '2026-12-22T12:00:00.000Z',
+  });
+
+  await saveActiveSession({
+    server,
+    roomId: '2222222222',
+    roomTitle: 'Room Two',
+    role: 'admin',
+    isOwner: false,
+    nick: 'coadmin',
+    sessionId: 'ses_coadmin_222',
+    memberToken: 'member-token-2222222222',
+    fingerprint: d2.fingerprint,
+    key: d2.key,
+    salt: salt2,
+    passwordVersion: 2,
+    createdAt: '2026-12-22T12:05:00.000Z',
+  });
+
+  let all = await restoreAllSavedSessions(server);
+  assert.equal(all.length, 2);
+
+  // Removing room 1 keeps co-admin room 2 intact even without adminToken
+  clearSavedSession('1111111111');
+  all = await restoreAllSavedSessions(server);
+  assert.equal(all.length, 1);
+  assert.equal(all[0].kind, 'chat');
+  if (all[0].kind === 'chat') {
+    assert.equal(all[0].session.roomId, '2222222222');
+    assert.equal(all[0].session.role, 'admin');
+    assert.equal(all[0].session.isOwner, false);
+    assert.equal(all[0].session.passwordVersion, 2);
+  }
+});
+
+test('clearSavedSession prevents an in-flight saveActiveSession from resurrecting the session', async () => {
+  installMemoryLocalStorage();
+  const salt = randomSaltBase64();
+  const derived = await deriveRoomCrypto('race-condition-pw', salt, { extractable: true });
+
+  const session: ActiveSession = {
+    server,
+    roomId: '5555555555',
+    roomTitle: 'Race Test',
+    role: 'member',
+    nick: 'leaver',
+    sessionId: 'ses_leaver_555',
+    memberToken: 'member-token-5555555555',
+    fingerprint: derived.fingerprint,
+    key: derived.key,
+    salt,
+    createdAt: '2026-12-22T12:10:00.000Z',
+  };
+
+  // Start saving (awaits async exportRoomKeyJwk), then clear immediately before it resolves
+  const savePromise = saveActiveSession(session);
+  clearSavedSession('5555555555');
+  await savePromise;
+
+  assert.equal(await restoreSavedSession(server), null);
+});

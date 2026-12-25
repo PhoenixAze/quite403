@@ -1,11 +1,13 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import type {
-  EncryptedMessageRecord,
-  JoinRequestRecord,
-  PublicRoomRecord,
-  RoomLookupRecord,
-  RoomMember,
-  ServerConfig,
+import {
+  DEFAULT_ROOM_SETTINGS,
+  type EncryptedMessageRecord,
+  type JoinRequestRecord,
+  type PublicRoomRecord,
+  type RoomLookupRecord,
+  type RoomMember,
+  type RoomSettings,
+  type ServerConfig,
 } from '../types';
 import { randomToken, sha256Hex } from './crypto';
 
@@ -13,10 +15,13 @@ export interface RoomEventHandlers {
   onMessageCreated?: (msg: EncryptedMessageRecord) => void;
   onMessageDeleted?: (id: string) => void;
   onMessagesPurged?: (ids: string[]) => void;
+  onMessagesCleared?: () => void;
   onJoinRequestCreated?: (req: JoinRequestRecord) => void;
   onJoinRequestUpdated?: (payload: { id: string; sessionId: string; status: 'pending' | 'approved' | 'rejected' }) => void;
   onMemberJoined?: (member: RoomMember) => void;
+  onMemberUpdated?: (member: RoomMember) => void;
   onMemberRemoved?: (sessionId: string) => void;
+  onRoomSettingsUpdated?: (room: PublicRoomRecord) => void;
   onRoomDestroyed?: () => void;
 }
 
@@ -37,18 +42,24 @@ function getSupabase(config: ServerConfig): SupabaseClient {
   return client;
 }
 
-class RelayHttpError extends Error {
+export class RelayHttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  retryAfterSeconds?: number;
+  constructor(status: number, message: string, extra?: { code?: string; retryAfterSeconds?: number }) {
     super(message);
     this.name = 'RelayHttpError';
     this.status = status;
+    this.code = extra?.code;
+    this.retryAfterSeconds = extra?.retryAfterSeconds;
   }
 }
 
 export type JoinRequestErrorCode =
   | 'wrong_password'
   | 'locked_out'
+  | 'nick_taken'
+  | 'joins_locked'
   | 'invalid_input'
   | 'not_found'
   | 'too_many_requests'
@@ -68,6 +79,17 @@ export class JoinRequestError extends Error {
     this.code = code;
     this.remainingAttempts = extra?.remainingAttempts;
     this.lockedUntil = extra?.lockedUntil;
+  }
+}
+
+export class SendMessageError extends Error {
+  code?: string;
+  retryAfterSeconds?: number;
+  constructor(message: string, code?: string, retryAfterSeconds?: number) {
+    super(message);
+    this.name = 'SendMessageError';
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -91,6 +113,8 @@ function parseJoinErrorCode(raw: unknown): JoinRequestErrorCode {
   if (
     raw === 'wrong_password' ||
     raw === 'locked_out' ||
+    raw === 'nick_taken' ||
+    raw === 'joins_locked' ||
     raw === 'invalid_input' ||
     raw === 'not_found' ||
     raw === 'too_many_requests'
@@ -118,19 +142,42 @@ async function relayFetch<T>(
   if (!res.ok) {
     throw new RelayHttpError(
       res.status,
-      typeof data.error === 'string' ? data.error : `Server error (${res.status})`
+      typeof data.error === 'string' ? data.error : `Server error (${res.status})`,
+      {
+        code: typeof data.code === 'string' ? data.code : undefined,
+        retryAfterSeconds: typeof data.retryAfterSeconds === 'number' ? data.retryAfterSeconds : undefined,
+      }
     );
   }
   return data as T;
 }
 
+function mapRoomSettings(raw: unknown): RoomSettings {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_ROOM_SETTINGS };
+  const s = raw as Record<string, unknown>;
+  return {
+    maxFileMb: typeof s.maxFileMb === 'number' ? s.maxFileMb : typeof s.max_file_mb === 'number' ? s.max_file_mb : DEFAULT_ROOM_SETTINGS.maxFileMb,
+    allowFiles: typeof s.allowFiles === 'boolean' ? s.allowFiles : typeof s.allow_files === 'boolean' ? s.allow_files : DEFAULT_ROOM_SETTINGS.allowFiles,
+    allowJoins: typeof s.allowJoins === 'boolean' ? s.allowJoins : typeof s.allow_joins === 'boolean' ? s.allow_joins : DEFAULT_ROOM_SETTINGS.allowJoins,
+    slowModeSeconds: typeof s.slowModeSeconds === 'number' ? s.slowModeSeconds : typeof s.slow_mode_seconds === 'number' ? s.slow_mode_seconds : DEFAULT_ROOM_SETTINGS.slowModeSeconds,
+    maxMsgsPerWindow: typeof s.maxMsgsPerWindow === 'number' ? s.maxMsgsPerWindow : typeof s.max_msgs_per_window === 'number' ? s.max_msgs_per_window : DEFAULT_ROOM_SETTINGS.maxMsgsPerWindow,
+    passwordVersion: typeof s.passwordVersion === 'number' ? s.passwordVersion : typeof s.password_version === 'number' ? s.password_version : DEFAULT_ROOM_SETTINGS.passwordVersion,
+  };
+}
+
 function mapRoomRow(data: Record<string, unknown>): PublicRoomRecord {
   const mapped: PublicRoomRecord = {
     id: String(data.id),
-    titleCiphertext: String(data.title_ciphertext),
-    titleIv: String(data.title_iv),
-    salt: String(data.salt),
-    createdAt: String(data.created_at),
+    titleCiphertext: String(data.title_ciphertext ?? data.titleCiphertext ?? ''),
+    titleIv: String(data.title_iv ?? data.titleIv ?? ''),
+    salt: String(data.salt ?? ''),
+    createdAt: String(data.created_at ?? data.createdAt ?? ''),
+    ownerSessionId: typeof data.owner_session_id === 'string'
+      ? data.owner_session_id
+      : typeof data.ownerSessionId === 'string'
+        ? data.ownerSessionId
+        : undefined,
+    settings: mapRoomSettings(data.settings ?? data),
   };
   if (typeof data.password_verifier === 'string' && data.password_verifier.length > 0) {
     mapped.passwordVerifier = data.password_verifier;
@@ -142,7 +189,20 @@ function mapRoomLookupRow(data: Record<string, unknown>): RoomLookupRecord {
   return {
     id: String(data.id),
     salt: String(data.salt),
-    createdAt: String(data.created_at),
+    createdAt: String(data.created_at ?? data.createdAt),
+    allowJoins: typeof data.allow_joins === 'boolean' ? data.allow_joins : typeof data.allowJoins === 'boolean' ? data.allowJoins : true,
+    passwordVersion: typeof data.password_version === 'number' ? data.password_version : typeof data.passwordVersion === 'number' ? data.passwordVersion : 1,
+  };
+}
+
+function mapMemberRow(r: Record<string, unknown>): RoomMember {
+  return {
+    sessionId: String(r.session_id ?? r.sessionId),
+    nick: String(r.nick),
+    role: r.role === 'admin' ? 'admin' : 'member',
+    isOwner: Boolean(r.is_owner ?? r.isOwner),
+    mutedUntil: typeof r.muted_until === 'string' ? r.muted_until : typeof r.mutedUntil === 'string' ? r.mutedUntil : null,
+    joinedAt: String(r.joined_at ?? r.joinedAt),
   };
 }
 
@@ -152,7 +212,7 @@ function mapJoinRequestRow(row: Record<string, unknown>): JoinRequestRecord {
     roomId: String(row.room_id),
     sessionId: String(row.session_id),
     nick: String(row.nick),
-    status: (row.status === 'approved' || row.status === 'rejected' ? row.status : 'pending'),
+    status: row.status === 'approved' || row.status === 'rejected' ? row.status : 'pending',
     createdAt: String(row.created_at),
     expiresAt: String(row.expires_at),
   };
@@ -184,11 +244,7 @@ export async function lookupRoom(
       throw new Error(typeof data.error === 'string' ? data.error : 'Failed to look up group.');
     }
     if (!data.exists || !data.room) return null;
-    return {
-      id: String(data.room.id),
-      salt: String(data.room.salt),
-      createdAt: String(data.room.createdAt),
-    };
+    return mapRoomLookupRow(data.room as Record<string, unknown>);
   }
 
   const supabase = getSupabase(config);
@@ -201,6 +257,40 @@ export async function lookupRoom(
   }
   if (!data || typeof data !== 'object') return null;
   return mapRoomLookupRow(data as Record<string, unknown>);
+}
+
+export async function fetchRoomState(
+  config: ServerConfig,
+  roomId: string,
+  token: string
+): Promise<PublicRoomRecord | null> {
+  if (config.mode === 'relay') {
+    try {
+      const res = await relayFetch<{ room: PublicRoomRecord }>(
+        config.url,
+        `/api/relay/rooms/${encodeURIComponent(roomId)}/state`,
+        {},
+        token
+      );
+      return res.room;
+    } catch (err) {
+      if (err instanceof RelayHttpError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  const supabase = getSupabase(config);
+  const { data, error } = await supabase.rpc('sessiz_get_room_state', {
+    p_room_id: roomId,
+    p_token: token,
+  });
+  if (error) {
+    // Graceful fallback if the user hasn't re-run the updated schema.sql yet
+    if (error.message.includes('sessiz_get_room_state')) return null;
+    throw new Error(error.message);
+  }
+  if (!data || typeof data !== 'object') return null;
+  return mapRoomRow(data as Record<string, unknown>);
 }
 
 export async function createRoom(
@@ -340,6 +430,36 @@ export async function submitJoinRequest(
   throw new Error('Unexpected response received from server. Please re-run Supabase schema.sql.');
 }
 
+export async function verifyRotatedPassword(
+  config: ServerConfig,
+  roomId: string,
+  token: string,
+  passwordVerifier: string
+): Promise<PublicRoomRecord> {
+  if (config.mode === 'relay') {
+    const res = await relayFetch<{ room: PublicRoomRecord }>(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/verify-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ passwordVerifier }),
+      },
+      token
+    );
+    return res.room;
+  }
+
+  const supabase = getSupabase(config);
+  const { data, error } = await supabase.rpc('sessiz_verify_room_password', {
+    p_room_id: roomId,
+    p_token: token,
+    p_password_verifier: passwordVerifier,
+  });
+  if (error) throw new Error(error.message);
+  if (!data || typeof data !== 'object') throw new Error('Incorrect password.');
+  return mapRoomRow(data as Record<string, unknown>);
+}
+
 export type JoinRequestCheckResult =
   | { state: 'ok'; request: JoinRequestRecord }
   | { state: 'not_found' }
@@ -393,14 +513,14 @@ export async function fetchJoinRequestStatus(
 export async function fetchPendingRequests(
   config: ServerConfig,
   roomId: string,
-  adminToken: string
+  adminOrMemberToken: string
 ): Promise<JoinRequestRecord[]> {
   if (config.mode === 'relay') {
     const res = await relayFetch<{ requests: JoinRequestRecord[] }>(
       config.url,
       `/api/relay/rooms/${encodeURIComponent(roomId)}/pending`,
       {},
-      adminToken
+      adminOrMemberToken
     );
     return res.requests;
   }
@@ -408,7 +528,7 @@ export async function fetchPendingRequests(
   const supabase = getSupabase(config);
   const { data, error } = await supabase.rpc('sessiz_list_pending_requests', {
     p_room_id: roomId,
-    p_admin_token: adminToken,
+    p_admin_token: adminOrMemberToken,
   });
 
   if (error) throw new Error(error.message);
@@ -421,14 +541,14 @@ export async function decideJoinRequest(
   roomId: string,
   requestId: string,
   decision: 'approved' | 'rejected',
-  adminToken: string
+  adminOrMemberToken: string
 ): Promise<void> {
   if (config.mode === 'relay') {
     await relayFetch(
       config.url,
       `/api/relay/rooms/${encodeURIComponent(roomId)}/join-requests/${encodeURIComponent(requestId)}/decision`,
       { method: 'POST', body: JSON.stringify({ decision }) },
-      adminToken
+      adminOrMemberToken
     );
     return;
   }
@@ -438,7 +558,7 @@ export async function decideJoinRequest(
     p_room_id: roomId,
     p_request_id: requestId,
     p_decision: decision,
-    p_admin_token: adminToken,
+    p_admin_token: adminOrMemberToken,
   });
   if (error) throw new Error(`Failed to apply decision: ${error.message}`);
 }
@@ -465,29 +585,77 @@ export async function fetchMembers(
   });
   if (error) throw new Error(error.message);
   const list = Array.isArray(data) ? data : [];
-  return list.map((row) => {
-    const r = row as Record<string, unknown>;
-    return {
-      sessionId: String(r.session_id),
-      nick: String(r.nick),
-      role: r.role === 'admin' ? 'admin' : 'member',
-      joinedAt: String(r.joined_at),
-    };
+  return list.map((row) => mapMemberRow(row as Record<string, unknown>));
+}
+
+export async function setMemberRole(
+  config: ServerConfig,
+  roomId: string,
+  sessionId: string,
+  role: 'admin' | 'member',
+  adminOrMemberToken: string
+): Promise<RoomMember | null> {
+  if (config.mode === 'relay') {
+    const res = await relayFetch<{ member: RoomMember }>(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(sessionId)}/role`,
+      { method: 'PATCH', body: JSON.stringify({ role }) },
+      adminOrMemberToken
+    );
+    return res.member;
+  }
+
+  const supabase = getSupabase(config);
+  const { data, error } = await supabase.rpc('sessiz_set_member_role', {
+    p_room_id: roomId,
+    p_session_id: sessionId,
+    p_role: role,
+    p_admin_token: adminOrMemberToken,
   });
+  if (error) throw new Error(error.message);
+  return data && typeof data === 'object' ? mapMemberRow(data as Record<string, unknown>) : null;
+}
+
+export async function setMemberMute(
+  config: ServerConfig,
+  roomId: string,
+  sessionId: string,
+  minutes: number,
+  adminOrMemberToken: string
+): Promise<RoomMember | null> {
+  if (config.mode === 'relay') {
+    const res = await relayFetch<{ member: RoomMember }>(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(sessionId)}/mute`,
+      { method: 'PATCH', body: JSON.stringify({ minutes }) },
+      adminOrMemberToken
+    );
+    return res.member;
+  }
+
+  const supabase = getSupabase(config);
+  const { data, error } = await supabase.rpc('sessiz_mute_member', {
+    p_room_id: roomId,
+    p_session_id: sessionId,
+    p_minutes: minutes,
+    p_admin_token: adminOrMemberToken,
+  });
+  if (error) throw new Error(error.message);
+  return data && typeof data === 'object' ? mapMemberRow(data as Record<string, unknown>) : null;
 }
 
 export async function removeMember(
   config: ServerConfig,
   roomId: string,
   sessionId: string,
-  adminToken: string
+  adminOrMemberToken: string
 ): Promise<void> {
   if (config.mode === 'relay') {
     await relayFetch(
       config.url,
       `/api/relay/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(sessionId)}`,
       { method: 'DELETE' },
-      adminToken
+      adminOrMemberToken
     );
     return;
   }
@@ -496,9 +664,188 @@ export async function removeMember(
   const { error } = await supabase.rpc('sessiz_remove_member', {
     p_room_id: roomId,
     p_session_id: sessionId,
-    p_admin_token: adminToken,
+    p_admin_token: adminOrMemberToken,
   });
   if (error) throw new Error(error.message);
+}
+
+export async function leaveRoom(
+  config: ServerConfig,
+  roomId: string,
+  memberToken: string
+): Promise<void> {
+  if (config.mode === 'relay') {
+    await relayFetch(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/leave`,
+      { method: 'POST' },
+      memberToken
+    );
+    return;
+  }
+
+  const supabase = getSupabase(config);
+  const { error } = await supabase.rpc('sessiz_leave_room', {
+    p_room_id: roomId,
+    p_member_token: memberToken,
+  });
+  if (error && !error.message.includes('sessiz_leave_room')) {
+    throw new Error(error.message);
+  }
+}
+
+export async function cancelJoinRequest(
+  config: ServerConfig,
+  roomId: string,
+  requestId: string,
+  memberToken: string
+): Promise<void> {
+  if (config.mode === 'relay') {
+    await relayFetch(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/join-requests/${encodeURIComponent(requestId)}`,
+      { method: 'DELETE' },
+      memberToken
+    );
+    return;
+  }
+
+  const supabase = getSupabase(config);
+  const { error } = await supabase.rpc('sessiz_cancel_join_request', {
+    p_room_id: roomId,
+    p_request_id: requestId,
+    p_member_token: memberToken,
+  });
+  if (error && !error.message.includes('sessiz_cancel_join_request')) {
+    throw new Error(error.message);
+  }
+}
+
+export async function updateRoomSettings(
+  config: ServerConfig,
+  roomId: string,
+  adminOrMemberToken: string,
+  patch: Partial<{
+    maxFileMb: number;
+    allowFiles: boolean;
+    allowJoins: boolean;
+    slowModeSeconds: number;
+    maxMsgsPerWindow: number;
+    titleCiphertext: string;
+    titleIv: string;
+  }>
+): Promise<PublicRoomRecord> {
+  if (config.mode === 'relay') {
+    const res = await relayFetch<{ room: PublicRoomRecord }>(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/settings`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+      adminOrMemberToken
+    );
+    return res.room;
+  }
+
+  const supabase = getSupabase(config);
+  const { data, error } = await supabase.rpc('sessiz_update_room_settings', {
+    p_room_id: roomId,
+    p_admin_token: adminOrMemberToken,
+    p_max_file_mb: patch.maxFileMb ?? null,
+    p_allow_files: typeof patch.allowFiles === 'boolean' ? patch.allowFiles : null,
+    p_allow_joins: typeof patch.allowJoins === 'boolean' ? patch.allowJoins : null,
+    p_slow_mode_seconds: patch.slowModeSeconds ?? null,
+    p_max_msgs_per_window: patch.maxMsgsPerWindow ?? null,
+    p_title_ciphertext: patch.titleCiphertext ?? null,
+    p_title_iv: patch.titleIv ?? null,
+  });
+  if (error) throw new Error(error.message);
+  return mapRoomRow(data as Record<string, unknown>);
+}
+
+export async function rotateRoomPassword(
+  config: ServerConfig,
+  roomId: string,
+  adminOrMemberToken: string,
+  params: {
+    salt: string;
+    passwordVerifier: string;
+    titleCiphertext: string;
+    titleIv: string;
+    clearMessages: boolean;
+  }
+): Promise<PublicRoomRecord> {
+  if (config.mode === 'relay') {
+    const res = await relayFetch<{ room: PublicRoomRecord }>(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/rotate-password`,
+      { method: 'POST', body: JSON.stringify(params) },
+      adminOrMemberToken
+    );
+    return res.room;
+  }
+
+  const supabase = getSupabase(config);
+  const { data, error } = await supabase.rpc('sessiz_rotate_password', {
+    p_room_id: roomId,
+    p_admin_token: adminOrMemberToken,
+    p_salt: params.salt,
+    p_password_verifier: params.passwordVerifier,
+    p_title_ciphertext: params.titleCiphertext,
+    p_title_iv: params.titleIv,
+    p_clear_messages: params.clearMessages,
+  });
+  if (error) throw new Error(error.message);
+  return mapRoomRow(data as Record<string, unknown>);
+}
+
+export async function clearRoomMessages(
+  config: ServerConfig,
+  roomId: string,
+  adminOrMemberToken: string
+): Promise<{ deletedMessages: number; deletedFiles: number }> {
+  if (config.mode === 'relay') {
+    return relayFetch(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/clear-messages`,
+      { method: 'POST' },
+      adminOrMemberToken
+    );
+  }
+
+  const supabase = getSupabase(config);
+  const { data, error } = await supabase.rpc('sessiz_clear_messages', {
+    p_room_id: roomId,
+    p_admin_token: adminOrMemberToken,
+  });
+  if (error) throw new Error(error.message);
+  const result = (data ?? {}) as Record<string, unknown>;
+  return {
+    deletedMessages: Number(result.deleted_messages ?? 0),
+    deletedFiles: Number(result.deleted_files ?? 0),
+  };
+}
+
+export async function resetRoomLockouts(
+  config: ServerConfig,
+  roomId: string,
+  adminOrMemberToken: string
+): Promise<{ cleared: number }> {
+  if (config.mode === 'relay') {
+    return relayFetch(
+      config.url,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/reset-lockouts`,
+      { method: 'POST' },
+      adminOrMemberToken
+    );
+  }
+
+  const supabase = getSupabase(config);
+  const { data, error } = await supabase.rpc('sessiz_reset_lockouts', {
+    p_room_id: roomId,
+    p_admin_token: adminOrMemberToken,
+  });
+  if (error) throw new Error(error.message);
+  const result = (data ?? {}) as Record<string, unknown>;
+  return { cleared: Number(result.cleared ?? 0) };
 }
 
 export async function fetchMessages(
@@ -539,21 +886,28 @@ export async function sendEncryptedMessage(
   }
 ): Promise<EncryptedMessageRecord> {
   if (config.mode === 'relay') {
-    const res = await relayFetch<{ message: EncryptedMessageRecord }>(
-      config.url,
-      `/api/relay/rooms/${encodeURIComponent(roomId)}/messages`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          messageType: params.messageType,
-          ciphertext: params.ciphertext,
-          iv: params.iv,
-          fileId: params.fileId ?? null,
-        }),
-      },
-      memberToken
-    );
-    return res.message;
+    try {
+      const res = await relayFetch<{ message: EncryptedMessageRecord }>(
+        config.url,
+        `/api/relay/rooms/${encodeURIComponent(roomId)}/messages`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            messageType: params.messageType,
+            ciphertext: params.ciphertext,
+            iv: params.iv,
+            fileId: params.fileId ?? null,
+          }),
+        },
+        memberToken
+      );
+      return res.message;
+    } catch (err) {
+      if (err instanceof RelayHttpError) {
+        throw new SendMessageError(err.message, err.code, err.retryAfterSeconds);
+      }
+      throw err;
+    }
   }
 
   const supabase = getSupabase(config);
@@ -565,7 +919,17 @@ export async function sendEncryptedMessage(
     p_iv: params.iv,
     p_file_id: params.fileId ?? null,
   });
-  if (error) throw new Error(`Failed to send message: ${error.message}`);
+  if (error) {
+    const match = error.message.match(/WAIT_(\d+)S/);
+    if (match) {
+      throw new SendMessageError(
+        error.message.replace(/WAIT_\d+S:\s*/, ''),
+        'flood_protection',
+        Number(match[1])
+      );
+    }
+    throw new SendMessageError(`Failed to send message: ${error.message}`);
+  }
   return mapMessageRow(data as Record<string, unknown>);
 }
 
@@ -625,7 +989,6 @@ export async function uploadEncryptedFile(
   }
 
   const supabase = getSupabase(config);
-  // 256-bit unguessable object name matching the bucket path regex policy
   const storagePath = `${roomId}/${randomToken(32)}.bin`;
   const binary = atob(params.encryptedBase64);
   const bytes = new Uint8Array(binary.length);
@@ -766,6 +1129,9 @@ export function subscribeToRoom(
         // ignore
       }
     });
+    source.addEventListener('messages:cleared', () => {
+      handlers.onMessagesCleared?.();
+    });
     source.addEventListener('join_request:created', (e) => {
       try {
         handlers.onJoinRequestCreated?.(JSON.parse((e as MessageEvent).data));
@@ -787,10 +1153,24 @@ export function subscribeToRoom(
         // ignore
       }
     });
+    source.addEventListener('member:updated', (e) => {
+      try {
+        handlers.onMemberUpdated?.(JSON.parse((e as MessageEvent).data));
+      } catch {
+        // ignore
+      }
+    });
     source.addEventListener('member:removed', (e) => {
       try {
         const data = JSON.parse((e as MessageEvent).data);
         if (typeof data.sessionId === 'string') handlers.onMemberRemoved?.(data.sessionId);
+      } catch {
+        // ignore
+      }
+    });
+    source.addEventListener('room:settings_updated', (e) => {
+      try {
+        handlers.onRoomSettingsUpdated?.(JSON.parse((e as MessageEvent).data));
       } catch {
         // ignore
       }
@@ -804,7 +1184,5 @@ export function subscribeToRoom(
     };
   }
 
-  // Supabase tables are locked down behind default-deny RLS; views reconcile via
-  // token-authenticated RPC polling so no table rows are ever exposed over public channels.
   return () => {};
 }

@@ -1,7 +1,12 @@
 export const ROOM_ID_REGEX = /^\d{10}$/;
 export const MAX_MESSAGE_LENGTH = 4000;
-export const MAX_RELAY_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
-export const MAX_SUPABASE_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_RELAY_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
+export const MAX_SUPABASE_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
+export const MIN_FILE_MB = 1;
+export const MAX_FILE_MB = 100;
+export const MAX_SLOW_MODE_SECONDS = 60;
+export const MIN_MSGS_PER_WINDOW = 2;
+export const MAX_MSGS_PER_WINDOW = 20;
 
 export function validateRoomId(raw: string): { valid: boolean; cleaned: string; error?: string } {
   const cleaned = raw.replace(/\s+/g, '');
@@ -33,6 +38,10 @@ export function generateRoomId(cryptoObj: Crypto = globalThis.crypto): string {
     out += String(bytes[i] % 10);
   }
   return out;
+}
+
+export function normalizeNickKey(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 export function validateNick(raw: string): { valid: boolean; cleaned: string; error?: string } {
@@ -143,4 +152,14 @@ export function isSafeHttpUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function getNickInitials(nick: string): string {
+  const clean = nick.trim();
+  if (!clean) return '?';
+  const parts = clean.split(/[\s_-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
 }

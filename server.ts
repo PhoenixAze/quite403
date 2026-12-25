@@ -11,12 +11,25 @@ const MAX_MEMBERS_PER_ROOM = 100;
 const MAX_PENDING_PER_ROOM = 50;
 const MAX_MESSAGES_PER_ROOM = 500;
 const MAX_FILES_PER_ROOM = 100;
-const MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB encrypted blob cap for relay
+const ABSOLUTE_MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB hard ceiling
 const MAX_FAILED_PASSWORD_ATTEMPTS = 5;
 const MAX_GLOBAL_FAILED_ATTEMPTS = 20;
 const PASSWORD_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+const FLOOD_WINDOW_MS = 10_000; // 10 seconds sliding window
+const FLOOD_AUTO_MUTE_MS = 30_000; // 30s auto-mute when spamming nonstop
+const FILE_WINDOW_MS = 60_000; // 60s window
+const MAX_FILES_PER_MINUTE_PER_MEMBER = 4;
 const ROOM_ID_RE = /^\d{10}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+interface RelayRoomSettings {
+  maxFileMb: number; // 1..100
+  allowFiles: boolean;
+  allowJoins: boolean;
+  slowModeSeconds: number; // 0..60
+  maxMsgsPerWindow: number; // 2..20 per 10s
+  passwordVersion: number;
+}
 
 interface RelayRoom {
   id: string;
@@ -25,8 +38,9 @@ interface RelayRoom {
   salt: string;
   passwordVerifier: string;
   adminTokenHash: string;
-  adminSessionId: string;
+  adminSessionId: string; // founder/owner sessionId
   createdAt: string;
+  settings: RelayRoomSettings;
 }
 
 interface RelayMember {
@@ -35,6 +49,7 @@ interface RelayMember {
   role: 'admin' | 'member';
   joinedAt: string;
   tokenHash: string;
+  mutedUntil: number | null;
 }
 
 interface RelayJoinRequest {
@@ -72,14 +87,34 @@ interface RelayFile {
   expiresAt: string;
 }
 
+interface MemberFloodState {
+  lastMessageAt: number;
+  recentTimestamps: number[];
+  recentFileTimestamps: number[];
+  strikes: number;
+  autoMutedUntil: number | null;
+}
+
 // Ephemeral in-memory store (zero plaintext, 24h auto-purge)
 const rooms = new Map<string, RelayRoom>();
 const members = new Map<string, Map<string, RelayMember>>();
 const joinRequests = new Map<string, Map<string, RelayJoinRequest>>();
 const joinAttempts = new Map<string, { failedCount: number; lockedUntil: number | null; updatedAt: number }>();
+const floodStates = new Map<string, MemberFloodState>();
 const messages = new Map<string, RelayMessage[]>();
 const files = new Map<string, RelayFile>();
 const sseClients = new Map<string, Set<express.Response>>();
+
+function defaultRoomSettings(): RelayRoomSettings {
+  return {
+    maxFileMb: 10,
+    allowFiles: true,
+    allowJoins: true,
+    slowModeSeconds: 1,
+    maxMsgsPerWindow: 6,
+    passwordVersion: 1,
+  };
+}
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
@@ -98,9 +133,17 @@ function isValidSessionId(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 8 && value.length <= 80;
 }
 
+function normalizeNick(value: string): string {
+  return value.trim().replace(/\s+/g, ' ');
+}
+
+function nickKey(value: string): string {
+  return normalizeNick(value).toLowerCase();
+}
+
 function isValidNick(value: unknown): value is string {
   if (typeof value !== 'string') return false;
-  const trimmed = value.trim();
+  const trimmed = normalizeNick(value);
   return trimmed.length >= 2 && trimmed.length <= 24;
 }
 
@@ -110,6 +153,55 @@ function isNonEmptyString(value: unknown, maxLen = 65536): value is string {
 
 function isSha256Hex(value: unknown): value is string {
   return typeof value === 'string' && SHA256_HEX_RE.test(value);
+}
+
+function isNickTaken(roomId: string, candidateNick: string, excludeSessionId?: string): boolean {
+  const key = nickKey(candidateNick);
+  const roomMembers = members.get(roomId);
+  if (roomMembers) {
+    for (const m of roomMembers.values()) {
+      if (excludeSessionId && m.sessionId === excludeSessionId) continue;
+      if (nickKey(m.nick) === key) return true;
+    }
+  }
+  const roomReqs = joinRequests.get(roomId);
+  if (roomReqs) {
+    const now = Date.now();
+    for (const r of roomReqs.values()) {
+      if (excludeSessionId && r.sessionId === excludeSessionId) continue;
+      if (r.status === 'pending' && Date.parse(r.expiresAt) > now && nickKey(r.nick) === key) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function mapPublicMember(room: RelayRoom, m: RelayMember) {
+  return {
+    sessionId: m.sessionId,
+    nick: m.nick,
+    role: m.role,
+    isOwner: m.sessionId === room.adminSessionId,
+    mutedUntil: m.mutedUntil && m.mutedUntil > Date.now() ? new Date(m.mutedUntil).toISOString() : null,
+    joinedAt: m.joinedAt,
+  };
+}
+
+function mapPublicRoom(room: RelayRoom, includeVerifier = false) {
+  const base: Record<string, unknown> = {
+    id: room.id,
+    titleCiphertext: room.titleCiphertext,
+    titleIv: room.titleIv,
+    salt: room.salt,
+    createdAt: room.createdAt,
+    ownerSessionId: room.adminSessionId,
+    settings: { ...room.settings },
+  };
+  if (includeVerifier) {
+    base.passwordVerifier = room.passwordVerifier;
+  }
+  return base;
 }
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -217,12 +309,44 @@ function verifyMember(roomId: string, token: string | null): RelayMember | null 
   return null;
 }
 
+/**
+ * Verifies admin privileges for BOTH the room founder (adminToken)
+ * AND any promoted co-admin (whose memberToken has role === 'admin').
+ */
 function verifyAdmin(roomId: string, token: string | null): boolean {
   if (!token) return false;
   const room = rooms.get(roomId);
   if (!room) return false;
   const hash = sha256Hex(token);
-  return timingSafeHexEqual(room.adminTokenHash, hash);
+  if (timingSafeHexEqual(room.adminTokenHash, hash)) return true;
+  const member = verifyMember(roomId, token);
+  return member?.role === 'admin';
+}
+
+function verifyOwner(roomId: string, token: string | null): boolean {
+  if (!token) return false;
+  const room = rooms.get(roomId);
+  if (!room) return false;
+  const hash = sha256Hex(token);
+  if (timingSafeHexEqual(room.adminTokenHash, hash)) return true;
+  const member = verifyMember(roomId, token);
+  return member?.sessionId === room.adminSessionId;
+}
+
+function getFloodState(roomId: string, sessionId: string): MemberFloodState {
+  const key = `${roomId}:${sessionId}`;
+  let st = floodStates.get(key);
+  if (!st) {
+    st = {
+      lastMessageAt: 0,
+      recentTimestamps: [],
+      recentFileTimestamps: [],
+      strikes: 0,
+      autoMutedUntil: null,
+    };
+    floodStates.set(key, st);
+  }
+  return st;
 }
 
 // Periodic 24h auto-purge sweep + rate-limit bucket cleanup every 60 seconds
@@ -235,6 +359,11 @@ const purgeTimer = setInterval(() => {
   for (const [k, v] of joinAttempts.entries()) {
     if ((v.lockedUntil !== null && v.lockedUntil <= now) || (v.lockedUntil === null && now - v.updatedAt > PASSWORD_LOCKOUT_MS)) {
       joinAttempts.delete(k);
+    }
+  }
+  for (const [k, v] of floodStates.entries()) {
+    if (now - v.lastMessageAt > 5 * 60_000 && (!v.autoMutedUntil || v.autoMutedUntil <= now)) {
+      floodStates.delete(k);
     }
   }
 }, 60_000);
@@ -250,7 +379,15 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
-  app.use(express.json({ limit: '10mb' }));
+  const defaultJsonParser = express.json({ limit: '1mb' });
+  const fileUploadJsonParser = express.json({ limit: '145mb' });
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && /^\/api\/relay\/rooms\/\d{10}\/files\/?$/.test(req.path)) {
+      fileUploadJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, mode: 'relay', ttlHours: 24 });
@@ -274,6 +411,8 @@ async function startServer() {
         id: room.id,
         salt: room.salt,
         createdAt: room.createdAt,
+        allowJoins: room.settings.allowJoins,
+        passwordVersion: room.settings.passwordVersion,
       },
     });
   });
@@ -328,34 +467,29 @@ async function startServer() {
       adminTokenHash,
       adminSessionId,
       createdAt: now,
+      settings: defaultRoomSettings(),
     };
 
     rooms.set(id, room);
     const roomMembers = new Map<string, RelayMember>();
     roomMembers.set(adminSessionId, {
       sessionId: adminSessionId,
-      nick: adminNick.trim(),
+      nick: normalizeNick(adminNick),
       role: 'admin',
       joinedAt: now,
       tokenHash: memberTokenHash,
+      mutedUntil: null,
     });
     members.set(id, roomMembers);
     joinRequests.set(id, new Map());
     messages.set(id, []);
 
     res.status(201).json({
-      room: {
-        id: room.id,
-        titleCiphertext: room.titleCiphertext,
-        titleIv: room.titleIv,
-        salt: room.salt,
-        passwordVerifier: room.passwordVerifier,
-        createdAt: room.createdAt,
-      },
+      room: mapPublicRoom(room, true),
     });
   });
 
-  // Submit a join request with brute-force wrong-password lockout (5 per client / 20 per room -> 15 min)
+  // Submit a join request with brute-force lockout + unique nick enforcement + join-lock check
   app.post('/api/relay/rooms/:roomId/join-requests', rateLimit('join-req', 20, 60_000), (req, res) => {
     const { roomId } = req.params;
     const { sessionId, nick, tokenHash, passwordVerifier } = req.body ?? {};
@@ -366,6 +500,14 @@ async function startServer() {
     }
     if (!isValidSessionId(sessionId) || !isValidNick(nick) || !isSha256Hex(tokenHash) || !isSha256Hex(passwordVerifier)) {
       res.status(400).json({ error: 'Invalid request data.' });
+      return;
+    }
+
+    if (!room.settings.allowJoins) {
+      res.status(403).json({
+        error: 'The admin has temporarily paused new joins for this group.',
+        code: 'joins_locked',
+      });
       return;
     }
 
@@ -442,6 +584,15 @@ async function startServer() {
     // Valid password: reset this caller's failed attempt counter
     joinAttempts.delete(clientKey);
 
+    const cleanedNick = normalizeNick(nick);
+    if (isNickTaken(roomId, cleanedNick, sessionId)) {
+      res.status(409).json({
+        error: `The nickname "${cleanedNick}" is already taken in this group. Choose another nickname.`,
+        code: 'nick_taken',
+      });
+      return;
+    }
+
     const reqMap = joinRequests.get(roomId) ?? new Map<string, RelayJoinRequest>();
     joinRequests.set(roomId, reqMap);
 
@@ -462,7 +613,7 @@ async function startServer() {
       id: crypto.randomUUID(),
       roomId,
       sessionId,
-      nick: nick.trim(),
+      nick: cleanedNick,
       tokenHash,
       status: 'pending',
       createdAt: new Date(now).toISOString(),
@@ -482,13 +633,7 @@ async function startServer() {
     broadcastRoom(roomId, 'join_request:created', publicReq);
     res.status(201).json({
       request: publicReq,
-      room: {
-        id: room.id,
-        titleCiphertext: room.titleCiphertext,
-        titleIv: room.titleIv,
-        salt: room.salt,
-        createdAt: room.createdAt,
-      },
+      room: mapPublicRoom(room, false),
     });
   });
 
@@ -523,11 +668,222 @@ async function startServer() {
     });
   });
 
+  // Cancel own pending join request
+  app.delete('/api/relay/rooms/:roomId/join-requests/:requestId', (req, res) => {
+    const { roomId, requestId } = req.params;
+    const token = getBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Authorization token is required.' });
+      return;
+    }
+    const reqMap = joinRequests.get(roomId);
+    const request = reqMap?.get(requestId);
+    if (!request) {
+      res.json({ ok: true });
+      return;
+    }
+    if (!timingSafeHexEqual(request.tokenHash, sha256Hex(token))) {
+      res.status(403).json({ error: 'You do not have access to this request.' });
+      return;
+    }
+    reqMap?.delete(requestId);
+    broadcastRoom(roomId, 'join_request:updated', {
+      id: request.id,
+      sessionId: request.sessionId,
+      status: 'rejected',
+    });
+    res.json({ ok: true });
+  });
+
+  // Member or admin: fetch current room settings & encrypted title (for password rotation / live sync)
+  app.get('/api/relay/rooms/:roomId/state', (req, res) => {
+    const { roomId } = req.params;
+    const room = rooms.get(roomId);
+    if (!room) {
+      res.status(404).json({ error: 'Group not found or deleted.' });
+      return;
+    }
+    const token = getBearerToken(req);
+    if (!verifyAdmin(roomId, token) && !verifyMember(roomId, token)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    res.json({ room: mapPublicRoom(room, false) });
+  });
+
+  // Member: verify new room password after admin rotates password
+  app.post('/api/relay/rooms/:roomId/verify-password', rateLimit('verify-pw', 15, 60_000), (req, res) => {
+    const { roomId } = req.params;
+    const room = rooms.get(roomId);
+    if (!room) {
+      res.status(404).json({ error: 'Group not found or deleted.' });
+      return;
+    }
+    const token = getBearerToken(req);
+    const member = verifyMember(roomId, token);
+    if (!member && !verifyAdmin(roomId, token)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const { passwordVerifier } = req.body ?? {};
+    if (!isSha256Hex(passwordVerifier)) {
+      res.status(400).json({ error: 'Invalid verifier.' });
+      return;
+    }
+    if (!timingSafeHexEqual(room.passwordVerifier, passwordVerifier)) {
+      res.status(403).json({ error: 'Incorrect password.' });
+      return;
+    }
+    res.json({ ok: true, room: mapPublicRoom(room, false) });
+  });
+
+  // Admin: update room settings (file limit MB, allowFiles, allowJoins, slowModeSeconds, maxMsgsPerWindow, rename title)
+  app.patch('/api/relay/rooms/:roomId/settings', (req, res) => {
+    const { roomId } = req.params;
+    const room = rooms.get(roomId);
+    if (!room) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (!verifyAdmin(roomId, getBearerToken(req))) {
+      res.status(403).json({ error: 'Only group admins can update settings.' });
+      return;
+    }
+    const {
+      maxFileMb,
+      allowFiles,
+      allowJoins,
+      slowModeSeconds,
+      maxMsgsPerWindow,
+      titleCiphertext,
+      titleIv,
+    } = req.body ?? {};
+
+    if (typeof maxFileMb === 'number' && Number.isFinite(maxFileMb)) {
+      room.settings.maxFileMb = Math.max(1, Math.min(100, Math.round(maxFileMb)));
+    }
+    if (typeof allowFiles === 'boolean') {
+      room.settings.allowFiles = allowFiles;
+    }
+    if (typeof allowJoins === 'boolean') {
+      room.settings.allowJoins = allowJoins;
+    }
+    if (typeof slowModeSeconds === 'number' && Number.isFinite(slowModeSeconds)) {
+      room.settings.slowModeSeconds = Math.max(0, Math.min(60, Math.round(slowModeSeconds)));
+    }
+    if (typeof maxMsgsPerWindow === 'number' && Number.isFinite(maxMsgsPerWindow)) {
+      room.settings.maxMsgsPerWindow = Math.max(2, Math.min(20, Math.round(maxMsgsPerWindow)));
+    }
+    if (isNonEmptyString(titleCiphertext, 4096) && isNonEmptyString(titleIv, 256)) {
+      room.titleCiphertext = titleCiphertext;
+      room.titleIv = titleIv;
+    }
+
+    const updated = mapPublicRoom(room, false);
+    broadcastRoom(roomId, 'room:settings_updated', updated);
+    res.json({ room: updated });
+  });
+
+  // Admin: rotate room password (new salt + verifier + re-encrypted title + optional wipe messages)
+  app.post('/api/relay/rooms/:roomId/rotate-password', (req, res) => {
+    const { roomId } = req.params;
+    const room = rooms.get(roomId);
+    if (!room) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (!verifyAdmin(roomId, getBearerToken(req))) {
+      res.status(403).json({ error: 'Only group admins can change the password.' });
+      return;
+    }
+    const { salt, passwordVerifier, titleCiphertext, titleIv, clearMessages } = req.body ?? {};
+    if (
+      !isNonEmptyString(salt, 256) ||
+      !isSha256Hex(passwordVerifier) ||
+      !isNonEmptyString(titleCiphertext, 4096) ||
+      !isNonEmptyString(titleIv, 256)
+    ) {
+      res.status(400).json({ error: 'Invalid password rotation payload.' });
+      return;
+    }
+
+    room.salt = salt;
+    room.passwordVerifier = passwordVerifier;
+    room.titleCiphertext = titleCiphertext;
+    room.titleIv = titleIv;
+    room.settings.passwordVersion += 1;
+
+    // Clear lockouts since the password changed
+    const prefix = `${roomId}:`;
+    for (const k of joinAttempts.keys()) {
+      if (k.startsWith(prefix)) joinAttempts.delete(k);
+    }
+
+    if (clearMessages) {
+      messages.set(roomId, []);
+      for (const [fId, f] of files.entries()) {
+        if (f.roomId === roomId) files.delete(fId);
+      }
+      broadcastRoom(roomId, 'messages:cleared', {});
+    }
+
+    const updated = mapPublicRoom(room, false);
+    broadcastRoom(roomId, 'room:settings_updated', updated);
+    res.json({ room: updated });
+  });
+
+  // Admin: clear all messages and files in the room
+  app.post('/api/relay/rooms/:roomId/clear-messages', (req, res) => {
+    const { roomId } = req.params;
+    if (!rooms.has(roomId)) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (!verifyAdmin(roomId, getBearerToken(req))) {
+      res.status(403).json({ error: 'Only group admins can clear chat history.' });
+      return;
+    }
+    const roomMsgs = messages.get(roomId) ?? [];
+    const deletedMessages = roomMsgs.length;
+    messages.set(roomId, []);
+    let deletedFiles = 0;
+    for (const [fId, f] of files.entries()) {
+      if (f.roomId === roomId) {
+        files.delete(fId);
+        deletedFiles += 1;
+      }
+    }
+    broadcastRoom(roomId, 'messages:cleared', {});
+    res.json({ deletedMessages, deletedFiles });
+  });
+
+  // Admin: reset failed password lockouts for the room
+  app.post('/api/relay/rooms/:roomId/reset-lockouts', (req, res) => {
+    const { roomId } = req.params;
+    if (!rooms.has(roomId)) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    if (!verifyAdmin(roomId, getBearerToken(req))) {
+      res.status(403).json({ error: 'Only group admins can reset lockouts.' });
+      return;
+    }
+    const prefix = `${roomId}:`;
+    let cleared = 0;
+    for (const k of Array.from(joinAttempts.keys())) {
+      if (k.startsWith(prefix)) {
+        joinAttempts.delete(k);
+        cleared += 1;
+      }
+    }
+    res.json({ cleared });
+  });
+
   // Admin: list pending join requests
   app.get('/api/relay/rooms/:roomId/pending', (req, res) => {
     const { roomId } = req.params;
     if (!verifyAdmin(roomId, getBearerToken(req))) {
-      res.status(403).json({ error: 'Only the group admin can view pending requests.' });
+      res.status(403).json({ error: 'Only group admins can view pending requests.' });
       return;
     }
     purgeExpired(roomId);
@@ -552,8 +908,9 @@ async function startServer() {
   app.post('/api/relay/rooms/:roomId/join-requests/:requestId/decision', (req, res) => {
     const { roomId, requestId } = req.params;
     const { decision } = req.body ?? {};
-    if (!verifyAdmin(roomId, getBearerToken(req))) {
-      res.status(403).json({ error: 'Only the group admin can make this decision.' });
+    const room = rooms.get(roomId);
+    if (!room || !verifyAdmin(roomId, getBearerToken(req))) {
+      res.status(403).json({ error: 'Only group admins can make this decision.' });
       return;
     }
     if (decision !== 'approved' && decision !== 'rejected') {
@@ -566,7 +923,6 @@ async function startServer() {
       res.status(404).json({ error: 'Request not found.' });
       return;
     }
-    request.status = decision;
 
     if (decision === 'approved') {
       const roomMembers = members.get(roomId) ?? new Map<string, RelayMember>();
@@ -575,20 +931,32 @@ async function startServer() {
         res.status(400).json({ error: 'Group member limit (100) reached.' });
         return;
       }
+      // Double-check unique nickname among active members
+      for (const m of roomMembers.values()) {
+        if (m.sessionId !== request.sessionId && nickKey(m.nick) === nickKey(request.nick)) {
+          request.status = 'rejected';
+          broadcastRoom(roomId, 'join_request:updated', {
+            id: request.id,
+            sessionId: request.sessionId,
+            status: request.status,
+          });
+          res.status(409).json({ error: `Nickname "${request.nick}" is already taken by an active member.` });
+          return;
+        }
+      }
+      request.status = 'approved';
       const member: RelayMember = {
         sessionId: request.sessionId,
         nick: request.nick,
         role: 'member',
         joinedAt: new Date().toISOString(),
         tokenHash: request.tokenHash,
+        mutedUntil: null,
       };
       roomMembers.set(request.sessionId, member);
-      broadcastRoom(roomId, 'member:joined', {
-        sessionId: member.sessionId,
-        nick: member.nick,
-        role: member.role,
-        joinedAt: member.joinedAt,
-      });
+      broadcastRoom(roomId, 'member:joined', mapPublicMember(room, member));
+    } else {
+      request.status = 'rejected';
     }
 
     broadcastRoom(roomId, 'join_request:updated', {
@@ -602,45 +970,162 @@ async function startServer() {
   // List active members (requires approved member or admin token)
   app.get('/api/relay/rooms/:roomId/members', (req, res) => {
     const { roomId } = req.params;
-    if (!rooms.has(roomId)) {
+    const room = rooms.get(roomId);
+    if (!room) {
       res.status(404).json({ error: 'Group not found or deleted.' });
       return;
     }
     const token = getBearerToken(req);
-    const isAdmin = verifyAdmin(roomId, token);
-    const member = verifyMember(roomId, token);
-    if (!isAdmin && !member) {
+    if (!verifyAdmin(roomId, token) && !verifyMember(roomId, token)) {
       res.status(403).json({ error: 'Access denied.' });
       return;
     }
     const roomMembers = members.get(roomId);
-    const list = roomMembers
-      ? Array.from(roomMembers.values()).map((m) => ({
-          sessionId: m.sessionId,
-          nick: m.nick,
-          role: m.role,
-          joinedAt: m.joinedAt,
-        }))
-      : [];
+    const list = roomMembers ? Array.from(roomMembers.values()).map((m) => mapPublicMember(room, m)) : [];
     res.json({ members: list });
+  });
+
+  // Admin: promote/demote member role
+  app.patch('/api/relay/rooms/:roomId/members/:sessionId/role', (req, res) => {
+    const { roomId, sessionId } = req.params;
+    const { role } = req.body ?? {};
+    const room = rooms.get(roomId);
+    const token = getBearerToken(req);
+    if (!room || !verifyAdmin(roomId, token)) {
+      res.status(403).json({ error: 'Only group admins can change member roles.' });
+      return;
+    }
+    if (role !== 'admin' && role !== 'member') {
+      res.status(400).json({ error: 'Role must be "admin" or "member".' });
+      return;
+    }
+    if (sessionId === room.adminSessionId) {
+      res.status(400).json({ error: 'The group founder role cannot be changed.' });
+      return;
+    }
+    const roomMembers = members.get(roomId);
+    const target = roomMembers?.get(sessionId);
+    if (!target) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+    if (role === 'member' && target.role === 'admin' && !verifyOwner(roomId, token)) {
+      const actor = verifyMember(roomId, token);
+      if (actor?.sessionId !== sessionId) {
+        res.status(403).json({ error: 'Only the group founder can demote another admin.' });
+        return;
+      }
+    }
+    target.role = role;
+    const publicMember = mapPublicMember(room, target);
+    broadcastRoom(roomId, 'member:updated', publicMember);
+    res.json({ member: publicMember });
+  });
+
+  // Admin: mute or unmute a member temporarily
+  app.patch('/api/relay/rooms/:roomId/members/:sessionId/mute', (req, res) => {
+    const { roomId, sessionId } = req.params;
+    const { minutes } = req.body ?? {};
+    const room = rooms.get(roomId);
+    if (!room || !verifyAdmin(roomId, getBearerToken(req))) {
+      res.status(403).json({ error: 'Only group admins can mute members.' });
+      return;
+    }
+    if (sessionId === room.adminSessionId) {
+      res.status(400).json({ error: 'The group founder cannot be muted.' });
+      return;
+    }
+    const target = members.get(roomId)?.get(sessionId);
+    if (!target) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+    if (typeof minutes !== 'number' || minutes <= 0) {
+      target.mutedUntil = null;
+      const st = floodStates.get(`${roomId}:${sessionId}`);
+      if (st) st.autoMutedUntil = null;
+    } else {
+      const clamped = Math.min(24 * 60, Math.max(1, Math.round(minutes)));
+      target.mutedUntil = Date.now() + clamped * 60_000;
+    }
+    const publicMember = mapPublicMember(room, target);
+    broadcastRoom(roomId, 'member:updated', publicMember);
+    res.json({ member: publicMember });
   });
 
   // Admin: kick/remove member
   app.delete('/api/relay/rooms/:roomId/members/:sessionId', (req, res) => {
     const { roomId, sessionId } = req.params;
-    if (!verifyAdmin(roomId, getBearerToken(req))) {
-      res.status(403).json({ error: 'Only the admin can remove members.' });
+    const token = getBearerToken(req);
+    const room = rooms.get(roomId);
+    if (!room || !verifyAdmin(roomId, token)) {
+      res.status(403).json({ error: 'Only group admins can remove members.' });
       return;
     }
-    const room = rooms.get(roomId);
-    if (!room || room.adminSessionId === sessionId) {
-      res.status(400).json({ error: 'Admin cannot remove themselves.' });
+    if (room.adminSessionId === sessionId) {
+      res.status(400).json({ error: 'The group founder cannot be removed.' });
       return;
     }
     const roomMembers = members.get(roomId);
+    const target = roomMembers?.get(sessionId);
+    if (target?.role === 'admin' && !verifyOwner(roomId, token)) {
+      res.status(403).json({ error: 'Only the group founder can remove another admin.' });
+      return;
+    }
     if (roomMembers?.delete(sessionId)) {
+      floodStates.delete(`${roomId}:${sessionId}`);
       broadcastRoom(roomId, 'member:removed', { sessionId });
     }
+    res.json({ ok: true });
+  });
+
+  // Member: leave group voluntarily (removes from members, frees nickname, transfers ownership if founder leaves)
+  app.post('/api/relay/rooms/:roomId/leave', (req, res) => {
+    const { roomId } = req.params;
+    const token = getBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Authorization token is required.' });
+      return;
+    }
+    const room = rooms.get(roomId);
+    if (!room) {
+      res.json({ ok: true });
+      return;
+    }
+    const member = verifyMember(roomId, token);
+    if (!member) {
+      res.status(403).json({ error: 'Member session not found.' });
+      return;
+    }
+
+    const leavingSessionId = member.sessionId;
+    const roomMembers = members.get(roomId);
+    roomMembers?.delete(leavingSessionId);
+    floodStates.delete(`${roomId}:${leavingSessionId}`);
+
+    const reqMap = joinRequests.get(roomId);
+    if (reqMap) {
+      for (const [reqId, r] of reqMap.entries()) {
+        if (r.sessionId === leavingSessionId) {
+          reqMap.delete(reqId);
+        }
+      }
+    }
+
+    if (room.adminSessionId === leavingSessionId && roomMembers && roomMembers.size > 0) {
+      const remaining = Array.from(roomMembers.values()).sort(
+        (a, b) => Date.parse(a.joinedAt) - Date.parse(b.joinedAt)
+      );
+      const successor = remaining.find((m) => m.role === 'admin') ?? remaining[0];
+      if (successor) {
+        successor.role = 'admin';
+        room.adminSessionId = successor.sessionId;
+        room.adminTokenHash = successor.tokenHash;
+        broadcastRoom(roomId, 'member:updated', mapPublicMember(room, successor));
+      }
+    }
+
+    broadcastRoom(roomId, 'member:removed', { sessionId: leavingSessionId });
     res.json({ ok: true });
   });
 
@@ -660,10 +1145,11 @@ async function startServer() {
     res.json({ messages: messages.get(roomId) ?? [] });
   });
 
-  // Post encrypted message (strictly ciphertext + IV)
-  app.post('/api/relay/rooms/:roomId/messages', rateLimit('send-msg', 60, 60_000), (req, res) => {
+  // Post encrypted message (strictly ciphertext + IV + anti-flood / slow-mode / mute enforcement)
+  app.post('/api/relay/rooms/:roomId/messages', rateLimit('send-msg', 90, 60_000), (req, res) => {
     const { roomId } = req.params;
-    if (!rooms.has(roomId)) {
+    const room = rooms.get(roomId);
+    if (!room) {
       res.status(404).json({ error: 'Group not found or deleted.' });
       return;
     }
@@ -673,6 +1159,60 @@ async function startServer() {
       res.status(403).json({ error: 'Admin approval is required to send messages.' });
       return;
     }
+
+    const now = Date.now();
+    // 1. Admin manual mute check
+    if (member.mutedUntil && member.mutedUntil > now) {
+      const retryAfterSeconds = Math.ceil((member.mutedUntil - now) / 1000);
+      res.status(429).json({
+        error: `You are muted by an admin for ${retryAfterSeconds}s.`,
+        code: 'muted',
+        retryAfterSeconds,
+      });
+      return;
+    }
+
+    // 2. Per-member anti-flood & slow-mode enforcement (admins bypass slow mode, still protected against runaway scripts)
+    const st = getFloodState(roomId, member.sessionId);
+    if (st.autoMutedUntil && st.autoMutedUntil > now) {
+      const retryAfterSeconds = Math.ceil((st.autoMutedUntil - now) / 1000);
+      res.status(429).json({
+        error: `Anti-flood protection active. Please wait ${retryAfterSeconds}s before sending again.`,
+        code: 'flood_protection',
+        retryAfterSeconds,
+      });
+      return;
+    }
+
+    if (member.role !== 'admin' && room.settings.slowModeSeconds > 0 && st.lastMessageAt > 0) {
+      const elapsed = now - st.lastMessageAt;
+      const minGapMs = room.settings.slowModeSeconds * 1000;
+      if (elapsed < minGapMs) {
+        const retryAfterSeconds = Math.ceil((minGapMs - elapsed) / 1000);
+        res.status(429).json({
+          error: `Slow mode is enabled. Wait ${retryAfterSeconds}s.`,
+          code: 'slow_mode',
+          retryAfterSeconds,
+        });
+        return;
+      }
+    }
+
+    st.recentTimestamps = st.recentTimestamps.filter((ts) => now - ts < FLOOD_WINDOW_MS);
+    const burstLimit = member.role === 'admin' ? Math.max(15, room.settings.maxMsgsPerWindow * 2) : room.settings.maxMsgsPerWindow;
+    if (st.recentTimestamps.length >= burstLimit) {
+      st.strikes += 1;
+      const cooldownMs = st.strikes >= 2 ? FLOOD_AUTO_MUTE_MS : 10_000;
+      st.autoMutedUntil = now + cooldownMs;
+      const retryAfterSeconds = Math.ceil(cooldownMs / 1000);
+      res.status(429).json({
+        error: `Too many messages sent at once. Anti-flood cooldown: ${retryAfterSeconds}s.`,
+        code: 'flood_protection',
+        retryAfterSeconds,
+      });
+      return;
+    }
+
     const { messageType, ciphertext, iv, fileId } = req.body ?? {};
     if (
       (messageType !== 'text' && messageType !== 'file') ||
@@ -685,13 +1225,19 @@ async function startServer() {
     let verifiedFileId: string | null = null;
     if (typeof fileId === 'string' && fileId.length > 0) {
       const f = files.get(fileId);
-      if (!f || f.roomId !== roomId || Date.parse(f.expiresAt) <= Date.now()) {
+      if (!f || f.roomId !== roomId || Date.parse(f.expiresAt) <= now) {
         res.status(400).json({ error: 'This file does not belong to the group or has expired.' });
         return;
       }
       verifiedFileId = fileId;
     }
-    const now = Date.now();
+
+    st.lastMessageAt = now;
+    st.recentTimestamps.push(now);
+    if (st.recentTimestamps.length <= 2) {
+      st.strikes = Math.max(0, st.strikes - 1);
+    }
+
     const msg: RelayMessage = {
       id: crypto.randomUUID(),
       roomId,
@@ -734,7 +1280,7 @@ async function startServer() {
     }
     const target = roomMsgs[idx];
     if (!isAdmin && target.senderSessionId !== member?.sessionId) {
-      res.status(403).json({ error: 'You can only delete your own messages unless you are the admin.' });
+      res.status(403).json({ error: 'You can only delete your own messages unless you are an admin.' });
       return;
     }
     roomMsgs.splice(idx, 1);
@@ -745,18 +1291,37 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Upload encrypted file blob (max 5 MB)
+  // Upload encrypted file blob (enforces per-room maxFileMb & allowFiles + anti-flood)
   app.post('/api/relay/rooms/:roomId/files', rateLimit('upload-file', 15, 60_000), (req, res) => {
     const { roomId } = req.params;
-    if (!rooms.has(roomId)) {
+    const room = rooms.get(roomId);
+    if (!room) {
       res.status(404).json({ error: 'Group not found or deleted.' });
       return;
     }
     const token = getBearerToken(req);
-    if (!verifyMember(roomId, token)) {
+    const member = verifyMember(roomId, token);
+    if (!member) {
       res.status(403).json({ error: 'Admin approval is required to send files.' });
       return;
     }
+    const now = Date.now();
+    if (member.mutedUntil && member.mutedUntil > now) {
+      res.status(429).json({ error: 'You are muted and cannot upload files right now.' });
+      return;
+    }
+    if (!room.settings.allowFiles) {
+      res.status(403).json({ error: 'File uploads are disabled by the group admin.' });
+      return;
+    }
+
+    const st = getFloodState(roomId, member.sessionId);
+    st.recentFileTimestamps = st.recentFileTimestamps.filter((ts) => now - ts < FILE_WINDOW_MS);
+    if (member.role !== 'admin' && st.recentFileTimestamps.length >= MAX_FILES_PER_MINUTE_PER_MEMBER) {
+      res.status(429).json({ error: 'Too many files uploaded in a short time. Wait a moment.' });
+      return;
+    }
+
     let roomFileCount = 0;
     for (const f of files.values()) {
       if (f.roomId === roomId) roomFileCount += 1;
@@ -765,20 +1330,23 @@ async function startServer() {
       res.status(429).json({ error: 'Active file limit (100) reached for this group.' });
       return;
     }
+
+    const roomMaxBytes = Math.min(ABSOLUTE_MAX_FILE_BYTES, room.settings.maxFileMb * 1024 * 1024);
     const { encryptedData, iv, metaCiphertext, metaIv, sizeBytes } = req.body ?? {};
     if (
-      !isNonEmptyString(encryptedData, MAX_FILE_BYTES * 2) ||
+      !isNonEmptyString(encryptedData, Math.ceil(roomMaxBytes * 1.6) + 1024) ||
       !isNonEmptyString(iv, 256) ||
       !isNonEmptyString(metaCiphertext, 8192) ||
       !isNonEmptyString(metaIv, 256) ||
       typeof sizeBytes !== 'number' ||
       sizeBytes <= 0 ||
-      sizeBytes > MAX_FILE_BYTES
+      sizeBytes > roomMaxBytes
     ) {
-      res.status(400).json({ error: 'File size or encrypted payload exceeds limit (max 5 MB).' });
+      res.status(400).json({ error: `File size exceeds the group limit (max ${room.settings.maxFileMb} MB).` });
       return;
     }
-    const now = Date.now();
+
+    st.recentFileTimestamps.push(now);
     const fileRecord: RelayFile = {
       id: crypto.randomUUID(),
       roomId,
@@ -822,15 +1390,15 @@ async function startServer() {
     res.json(purgeExpired(roomId));
   });
 
-  // Admin: destroy entire room immediately
+  // Admin: destroy entire room immediately (owner only)
   app.delete('/api/relay/rooms/:roomId', (req, res) => {
     const { roomId } = req.params;
     if (!rooms.has(roomId)) {
       res.status(404).json({ error: 'Group not found.' });
       return;
     }
-    if (!verifyAdmin(roomId, getBearerToken(req))) {
-      res.status(403).json({ error: 'Only the admin can permanently delete this group.' });
+    if (!verifyOwner(roomId, getBearerToken(req))) {
+      res.status(403).json({ error: 'Only the group founder can permanently delete this group.' });
       return;
     }
     rooms.delete(roomId);
@@ -840,6 +1408,9 @@ async function startServer() {
     const attemptPrefix = `${roomId}:`;
     for (const attemptKey of joinAttempts.keys()) {
       if (attemptKey.startsWith(attemptPrefix)) joinAttempts.delete(attemptKey);
+    }
+    for (const floodKey of floodStates.keys()) {
+      if (floodKey.startsWith(attemptPrefix)) floodStates.delete(floodKey);
     }
     for (const [fId, f] of files.entries()) {
       if (f.roomId === roomId) files.delete(fId);
@@ -859,7 +1430,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Server-Sent Events stream for real-time updates (zero polling simulation)
+  // Server-Sent Events stream for real-time updates
   app.get('/api/relay/rooms/:roomId/events', (req, res) => {
     const { roomId } = req.params;
     if (!ROOM_ID_RE.test(roomId)) {

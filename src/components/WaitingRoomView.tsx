@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Clock, ShieldAlert } from 'lucide-react';
 import type { PendingSession } from '../types';
-import { fetchJoinRequestStatus, subscribeToRoom } from '../lib/chatBackend';
+import { cancelJoinRequest, fetchJoinRequestStatus, subscribeToRoom } from '../lib/chatBackend';
 import { isExpired } from '../lib/ttl';
 import { formatRoomId } from '../lib/validation';
 
@@ -17,6 +17,7 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
   const [status, setStatus] = useState<WaitingState>(() =>
     pending.expiresAt && isExpired(pending.expiresAt) ? 'expired' : 'pending'
   );
+  const [canceling, setCanceling] = useState(false);
   const resolvedRef = useRef(false);
 
   useEffect(() => {
@@ -95,6 +96,25 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
     };
   }, [pending, onApproved]);
 
+  const handleCancelSelf = async () => {
+    if (canceling) return;
+    setCanceling(true);
+    resolvedRef.current = true;
+    if (status === 'pending') {
+      try {
+        await cancelJoinRequest(
+          pending.server,
+          pending.room.id,
+          pending.requestId,
+          pending.memberToken
+        );
+      } catch {
+        // Exit locally even if request already expired/rejected
+      }
+    }
+    onCancel();
+  };
+
   const title =
     status === 'pending'
       ? 'Waiting for admin approval'
@@ -104,13 +124,15 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
 
   const description =
     status === 'pending'
-      ? 'The group password was verified on your device. Even if you close the app, this request stays saved — once the admin approves you, you will enter the chat directly.'
+      ? pending.rememberSession !== false
+        ? 'The group password was verified on your device. Even if you close the app, this request stays saved — once the admin approves you, you will enter the chat directly.'
+        : 'The group password was verified on your device (memory-only session). Keep this window open until the admin approves your request.'
       : status === 'rejected'
         ? 'The group admin did not approve this join request. Returning to the home screen will clear the session and key from this device.'
         : 'This join request has expired after 24 hours, was canceled, or the group no longer exists. Return to the home screen to try again.';
 
   return (
-    <div className="min-h-screen bg-[#0c0c0e] text-[#ededef] flex flex-col px-6 sm:px-10 py-8">
+    <div className="flex-1 h-full overflow-y-auto bg-[#0c0c0e] text-[#ededef] flex flex-col px-6 sm:px-10 py-8">
       <header className="w-full max-w-[960px] mx-auto">
         <span className="text-lg font-semibold tracking-tight text-[#ededef] select-none">
           Quite
@@ -149,11 +171,16 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
 
           <button
             type="button"
-            onClick={onCancel}
-            className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-md border border-[#2a2a32] bg-[#141418] hover:border-[#3c3c47] hover:bg-[#1a1a20] text-sm font-medium text-[#ededef] transition-colors whitespace-nowrap"
+            disabled={canceling}
+            onClick={() => void handleCancelSelf()}
+            className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-md border border-[#2a2a32] bg-[#141418] hover:border-[#3c3c47] hover:bg-[#1a1a20] disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium text-[#ededef] transition-colors whitespace-nowrap"
           >
             <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-            {status === 'pending' ? 'Cancel and exit' : 'Back to home'}
+            {canceling
+              ? 'Canceling...'
+              : status === 'pending'
+                ? 'Cancel and exit'
+                : 'Back to home'}
           </button>
         </div>
       </main>

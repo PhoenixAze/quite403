@@ -1,38 +1,55 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ActiveSession, PendingSession, PublicRoomRecord, ServerConfig } from './types';
 import { EntryView } from './components/EntryView';
 import { WaitingRoomView } from './components/WaitingRoomView';
 import { ChatRoomView } from './components/ChatRoomView';
+import { RoomRail, type RoomRailItem } from './components/RoomRail';
 import { resolveAppServerConfig } from './lib/appConfig';
 import {
   clearSavedSession,
-  restoreSavedSession,
+  restoreAllSavedSessions,
   saveActiveSession,
   savePendingSession,
+  type RestoredSession,
 } from './lib/sessionStorage';
 
-type AppScreen =
-  | { kind: 'restoring' }
-  | { kind: 'entry' }
-  | { kind: 'waiting'; pending: PendingSession }
-  | { kind: 'chat'; session: ActiveSession };
+interface RoomMeta {
+  title?: string;
+  unreadCount: number;
+  pendingAdminCount: number;
+}
+
+function getRoomId(entry: RestoredSession): string {
+  return entry.kind === 'chat' ? entry.session.roomId : entry.pending.room.id;
+}
+
+function getRoomTitle(entry: RestoredSession): string {
+  return entry.kind === 'chat' ? entry.session.roomTitle : entry.pending.roomTitle;
+}
 
 export default function App() {
-  const [screen, setScreen] = useState<AppScreen>({ kind: 'restoring' });
+  const [restoring, setRestoring] = useState(true);
+  const [rooms, setRooms] = useState<RestoredSession[]>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [showingEntry, setShowingEntry] = useState(false);
+  const [readmeAcknowledged, setReadmeAcknowledged] = useState(false);
+  const [roomMeta, setRoomMeta] = useState<Record<string, RoomMeta>>({});
   const [exitBanner, setExitBanner] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     const resolved = resolveAppServerConfig();
-    void restoreSavedSession(resolved.config).then((restored) => {
+    void restoreAllSavedSessions(resolved.config).then((restored) => {
       if (!active) return;
-      if (restored?.kind === 'chat') {
-        setScreen({ kind: 'chat', session: restored.session });
-      } else if (restored?.kind === 'waiting') {
-        setScreen({ kind: 'waiting', pending: restored.pending });
+      if (restored.length > 0) {
+        setRooms(restored);
+        setActiveRoomId(getRoomId(restored[0]));
+        setShowingEntry(false);
+        setReadmeAcknowledged(true);
       } else {
-        setScreen({ kind: 'entry' });
+        setShowingEntry(true);
       }
+      setRestoring(false);
     });
     return () => {
       active = false;
@@ -41,12 +58,19 @@ export default function App() {
 
   const handleJoinedPending = useCallback((pending: PendingSession) => {
     setExitBanner(null);
+    setReadmeAcknowledged(true);
     if (pending.rememberSession !== false) {
       void savePendingSession(pending);
     } else {
-      clearSavedSession();
+      clearSavedSession(pending.room.id);
     }
-    setScreen({ kind: 'waiting', pending });
+    setRooms((prev) => {
+      const next = prev.filter((item) => getRoomId(item) !== pending.room.id);
+      next.push({ kind: 'waiting', pending });
+      return next;
+    });
+    setActiveRoomId(pending.room.id);
+    setShowingEntry(false);
   }, []);
 
   const handleRoomCreated = useCallback(
@@ -63,11 +87,13 @@ export default function App() {
       key: CryptoKey;
     }) => {
       setExitBanner(null);
+      setReadmeAcknowledged(true);
       const session: ActiveSession = {
         server: data.server,
         roomId: data.room.id,
         roomTitle: data.roomTitle,
         role: 'admin',
+        isOwner: true,
         nick: data.nick,
         sessionId: data.sessionId,
         memberToken: data.memberToken,
@@ -75,14 +101,22 @@ export default function App() {
         fingerprint: data.fingerprint,
         key: data.key,
         salt: data.room.salt,
+        passwordVersion: data.room.settings?.passwordVersion ?? 1,
         createdAt: data.room.createdAt,
+        rememberSession: data.rememberSession,
       };
       if (data.rememberSession) {
         void saveActiveSession(session);
       } else {
-        clearSavedSession();
+        clearSavedSession(session.roomId);
       }
-      setScreen({ kind: 'chat', session });
+      setRooms((prev) => {
+        const next = prev.filter((item) => getRoomId(item) !== session.roomId);
+        next.push({ kind: 'chat', session });
+        return next;
+      });
+      setActiveRoomId(session.roomId);
+      setShowingEntry(false);
     },
     []
   );
@@ -94,73 +128,202 @@ export default function App() {
       roomId: pending.room.id,
       roomTitle: pending.roomTitle,
       role: 'member',
+      isOwner: false,
       nick: pending.nick,
       sessionId: pending.sessionId,
       memberToken: pending.memberToken,
       fingerprint: pending.fingerprint,
       key: pending.key,
       salt: pending.room.salt,
+      passwordVersion: pending.room.settings?.passwordVersion ?? 1,
       createdAt: pending.room.createdAt,
+      rememberSession: pending.rememberSession,
     };
     if (pending.rememberSession !== false) {
       void saveActiveSession(session);
     } else {
-      clearSavedSession();
+      clearSavedSession(session.roomId);
     }
-    setScreen({ kind: 'chat', session });
+    setRooms((prev) =>
+      prev.map((item) =>
+        getRoomId(item) === pending.room.id ? { kind: 'chat', session } : item
+      )
+    );
   }, []);
 
-  const handleExit = useCallback((reason?: string) => {
-    clearSavedSession();
-    setScreen({ kind: 'entry' });
-    setExitBanner(reason ?? null);
+  const handleSessionUpdated = useCallback((updated: ActiveSession) => {
+    if (updated.rememberSession !== false) {
+      void saveActiveSession(updated);
+    }
+    setRooms((prev) =>
+      prev.map((item) =>
+        item.kind === 'chat' && item.session.roomId === updated.roomId
+          ? { kind: 'chat', session: updated }
+          : item
+      )
+    );
   }, []);
+
+  const handleRoomMetaUpdate = useCallback(
+    (roomId: string, meta: { title?: string; pendingAdminCount?: number; unreadDelta?: number }) => {
+      setRoomMeta((prev) => {
+        const current = prev[roomId] ?? { unreadCount: 0, pendingAdminCount: 0 };
+        return {
+          ...prev,
+          [roomId]: {
+            title: meta.title ?? current.title,
+            pendingAdminCount: meta.pendingAdminCount ?? current.pendingAdminCount,
+            unreadCount: current.unreadCount + (meta.unreadDelta ?? 0),
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleExitRoom = useCallback((roomId: string, reason?: string) => {
+    clearSavedSession(roomId);
+    setRoomMeta((prev) => {
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+    setRooms((prev) => {
+      const remaining = prev.filter((item) => getRoomId(item) !== roomId);
+      setActiveRoomId((currActive) => {
+        if (currActive !== roomId) return currActive;
+        if (remaining.length > 0) {
+          return getRoomId(remaining[0]);
+        }
+        setShowingEntry(true);
+        return null;
+      });
+      if (remaining.length === 0) {
+        setShowingEntry(true);
+      }
+      return remaining;
+    });
+    if (reason) {
+      setExitBanner(reason);
+    }
+  }, []);
+
+  const handleSelectRoom = useCallback((roomId: string) => {
+    setActiveRoomId(roomId);
+    setShowingEntry(false);
+    setRoomMeta((prev) => {
+      const current = prev[roomId];
+      if (!current || current.unreadCount === 0) return prev;
+      return {
+        ...prev,
+        [roomId]: { ...current, unreadCount: 0 },
+      };
+    });
+  }, []);
+
+  const railItems: RoomRailItem[] = useMemo(
+    () =>
+      rooms.map((entry) => {
+        const id = getRoomId(entry);
+        const meta = roomMeta[id];
+        return {
+          roomId: id,
+          title: meta?.title ?? getRoomTitle(entry),
+          kind: entry.kind,
+          unreadCount: meta?.unreadCount ?? 0,
+          pendingAdminCount: meta?.pendingAdminCount ?? 0,
+          isAdmin: entry.kind === 'chat' && entry.session.role === 'admin',
+        };
+      }),
+    [rooms, roomMeta]
+  );
+
+  const existingRoomIds = useMemo(() => rooms.map(getRoomId), [rooms]);
+
+  if (restoring) {
+    return (
+      <div className="h-dvh w-full flex items-center justify-center bg-[#0c0c0e] text-sm text-[#9a9aa4]">
+        Restoring sessions...
+      </div>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-[#0c0c0e] text-[#ededef]">
-      {exitBanner && screen.kind === 'entry' && (
-        <div
-          role="status"
-          className="fixed bottom-5 right-5 z-40 max-w-sm rounded-md border border-[#2a2a32] bg-[#17171b] px-4 py-3 text-xs text-[#ededef] flex items-center justify-between gap-4"
-        >
-          <span>{exitBanner}</span>
-          <button
-            type="button"
-            onClick={() => setExitBanner(null)}
-            className="text-[#ededef] underline underline-offset-4 hover:text-white whitespace-nowrap shrink-0"
+    <div className="h-dvh w-full overflow-hidden bg-[#0c0c0e] text-[#ededef] flex flex-col lg:flex-row">
+      {/* Multi-group rail visible whenever the user has at least 1 open group */}
+      {rooms.length > 0 && (
+        <RoomRail
+          rooms={railItems}
+          activeRoomId={activeRoomId}
+          showingEntry={showingEntry}
+          onSelectRoom={handleSelectRoom}
+          onAddRoom={() => setShowingEntry(true)}
+        />
+      )}
+
+      {/* Workspace area */}
+      <div className="flex-1 flex min-w-0 min-h-0 h-full overflow-hidden relative">
+        {exitBanner && showingEntry && (
+          <div
+            role="status"
+            className="fixed bottom-5 right-5 z-50 max-w-sm rounded-md border border-[#2a2a32] bg-[#17171b] px-4 py-3 text-xs text-[#ededef] flex items-center justify-between gap-4"
           >
-            Close
-          </button>
-        </div>
-      )}
+            <span>{exitBanner}</span>
+            <button
+              type="button"
+              onClick={() => setExitBanner(null)}
+              className="text-[#ededef] underline underline-offset-4 hover:text-white whitespace-nowrap shrink-0"
+            >
+              Close
+            </button>
+          </div>
+        )}
 
-      {screen.kind === 'restoring' && (
-        <div className="min-h-screen flex items-center justify-center bg-[#0c0c0e] text-sm text-[#9a9aa4]">
-          Restoring session...
-        </div>
-      )}
+        {/* Keep all joined/pending rooms mounted so live events and unread counts stay active */}
+        {rooms.map((entry) => {
+          const id = getRoomId(entry);
+          const isVisible = !showingEntry && activeRoomId === id;
 
-      {screen.kind === 'entry' && (
-        <EntryView
-          onJoinedPending={handleJoinedPending}
-          onRoomCreated={handleRoomCreated}
-        />
-      )}
+          return (
+            <div
+              key={id}
+              className={isVisible ? 'flex-1 flex min-w-0 min-h-0 h-full w-full' : 'hidden'}
+            >
+              {entry.kind === 'waiting' ? (
+                <WaitingRoomView
+                  pending={entry.pending}
+                  onApproved={handleApproved}
+                  onCancel={() => handleExitRoom(id)}
+                />
+              ) : (
+                <ChatRoomView
+                  session={entry.session}
+                  isActiveTab={isVisible}
+                  onSessionUpdated={handleSessionUpdated}
+                  onRoomMetaUpdate={(meta) => handleRoomMetaUpdate(id, meta)}
+                  onExit={(reason) => handleExitRoom(id, reason)}
+                />
+              )}
+            </div>
+          );
+        })}
 
-      {screen.kind === 'waiting' && (
-        <WaitingRoomView
-          pending={screen.pending}
-          onApproved={handleApproved}
-          onCancel={() => handleExit()}
-        />
-      )}
-
-      {screen.kind === 'chat' && (
-        <ChatRoomView
-          session={screen.session}
-          onExit={handleExit}
-        />
-      )}
+        {/* Entry screen for first room OR adding another concurrent group */}
+        {(showingEntry || rooms.length === 0) && (
+          <div className="flex-1 h-full w-full overflow-y-auto">
+            <EntryView
+              initialReadmeAcknowledged={readmeAcknowledged}
+              hasOpenRooms={rooms.length > 0}
+              existingRoomIds={existingRoomIds}
+              onReadmeAcknowledged={() => setReadmeAcknowledged(true)}
+              onCancel={rooms.length > 0 ? () => setShowingEntry(false) : undefined}
+              onOpenExistingRoom={(roomId) => handleSelectRoom(roomId)}
+              onJoinedPending={handleJoinedPending}
+              onRoomCreated={handleRoomCreated}
+            />
+          </div>
+        )}
+      </div>
     </div>
   );
 }

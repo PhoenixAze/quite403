@@ -89,3 +89,11 @@ test('TTL helpers accurately track 24h expiry', () => {
   assert.equal(formatRemainingTtl(in24h, now), '24h 00m');
   assert.equal(formatRemainingTtl(past, now), 'expired');
 });
+
+test('normalizeNickKey and getNickInitials handle whitespace and casing', async () => {
+  const { normalizeNickKey, getNickInitials } = await import('./validation');
+  assert.equal(normalizeNickKey('  Alice   Smith '), 'alice smith');
+  assert.equal(normalizeNickKey('ALICE smith'), normalizeNickKey('alice  smith'));
+  assert.equal(getNickInitials('Alice Smith'), 'AS');
+  assert.equal(getNickInitials('tux'), 'TU');
+});

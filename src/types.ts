@@ -6,10 +6,30 @@ export interface ServerConfig {
   anonKey?: string;
 }
 
+export interface RoomSettings {
+  maxFileMb: number; // 1..100 MB (disabled when allowFiles is false)
+  allowFiles: boolean;
+  allowJoins: boolean;
+  slowModeSeconds: number; // 0..60 seconds minimum gap between messages
+  maxMsgsPerWindow: number; // max messages per 10 seconds per member (2..20)
+  passwordVersion: number; // increments when admin rotates room password
+}
+
+export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
+  maxFileMb: 10,
+  allowFiles: true,
+  allowJoins: true,
+  slowModeSeconds: 1,
+  maxMsgsPerWindow: 6,
+  passwordVersion: 1,
+};
+
 export interface RoomLookupRecord {
   id: string;
   salt: string;
   createdAt: string;
+  allowJoins?: boolean;
+  passwordVersion?: number;
 }
 
 export interface PublicRoomRecord {
@@ -19,12 +39,16 @@ export interface PublicRoomRecord {
   salt: string;
   passwordVerifier?: string;
   createdAt: string;
+  ownerSessionId?: string;
+  settings?: RoomSettings;
 }
 
 export interface RoomMember {
   sessionId: string;
   nick: string;
   role: 'admin' | 'member';
+  isOwner?: boolean;
+  mutedUntil?: string | null;
   joinedAt: string;
 }
 
@@ -82,6 +106,7 @@ export interface ActiveSession {
   roomId: string;
   roomTitle: string;
   role: 'admin' | 'member';
+  isOwner?: boolean;
   nick: string;
   sessionId: string;
   memberToken: string;
@@ -89,7 +114,9 @@ export interface ActiveSession {
   fingerprint: string;
   key: CryptoKey;
   salt: string;
+  passwordVersion?: number;
   createdAt: string;
+  rememberSession?: boolean;
 }
 
 export interface PendingSession {

@@ -9,13 +9,19 @@
 --      on all tables are revoked (default-deny RLS).
 --   2. All operations go exclusively through SECURITY DEFINER RPC functions that
 --      verify tokens (admin_token_hash / token_hash are never returned to clients).
---   3. Join requests verify password_verifier on the server; room lookup never
---      exposes password_verifier or the encrypted title, and 5 consecutive wrong
+--   3. Founder (rooms.admin_token_hash) and promoted co-admins (members.role = 'admin')
+--      both hold admin privileges; only the founder can demote/remove co-admins
+--      or permanently destroy the room.
+--   4. Unique case-insensitive nicknames per group across active members and
+--      pending join requests.
+--   5. Join requests verify password_verifier on the server; 5 consecutive wrong
 --      attempts (20 per group) trigger a 15-minute temporary lockout.
---   4. When sending messages, sender_session_id is derived from the verified member
---      row rather than client input (prevents spoofing).
---   5. Per-group limits apply to messages, files, and pending join requests.
---   6. Messages and files are automatically deleted after 24 hours.
+--   6. Per-member anti-flood, slow-mode, burst limit, and admin mute checks are
+--      enforced server-side on message send and file upload.
+--   7. Admin controls: promote/demote admins, mute/unmute, rotate password
+--      (with key version bump), rename group, adjust file limit (1-100 MB) and
+--      toggle uploads, lock new joins, clear history, and reset lockouts.
+--   8. Messages and files are automatically deleted after 24 hours.
 
 create extension if not exists pgcrypto with schema extensions;
 
@@ -28,8 +34,24 @@ create table if not exists public.rooms (
   password_verifier text not null check (password_verifier ~ '^[0-9a-f]{64}$'),
   admin_token_hash text not null check (admin_token_hash ~ '^[0-9a-f]{64}$'),
   admin_session_id text not null check (char_length(admin_session_id) between 8 and 80),
+  max_file_mb integer not null default 10 check (max_file_mb between 1 and 100),
+  allow_files boolean not null default true,
+  allow_joins boolean not null default true,
+  slow_mode_seconds integer not null default 1 check (slow_mode_seconds between 0 and 60),
+  max_msgs_per_window integer not null default 6 check (max_msgs_per_window between 2 and 20),
+  password_version integer not null default 1 check (password_version >= 1),
   created_at timestamptz not null default now()
 );
+
+-- Idempotent migrations for existing rooms table
+alter table public.rooms add column if not exists max_file_mb integer not null default 10;
+alter table public.rooms add column if not exists allow_files boolean not null default true;
+alter table public.rooms add column if not exists allow_joins boolean not null default true;
+alter table public.rooms add column if not exists slow_mode_seconds integer not null default 1;
+alter table public.rooms add column if not exists max_msgs_per_window integer not null default 6;
+alter table public.rooms add column if not exists password_version integer not null default 1;
+alter table public.rooms drop constraint if exists rooms_max_file_mb_check;
+alter table public.rooms add constraint rooms_max_file_mb_check check (max_file_mb between 1 and 100);
 
 -- 2. Approved members
 create table if not exists public.members (
@@ -38,9 +60,12 @@ create table if not exists public.members (
   nick text not null check (char_length(nick) between 2 and 24),
   role text not null check (role in ('admin', 'member')),
   token_hash text not null check (token_hash ~ '^[0-9a-f]{64}$'),
+  muted_until timestamptz,
   joined_at timestamptz not null default now(),
   primary key (room_id, session_id)
 );
+
+alter table public.members add column if not exists muted_until timestamptz;
 
 -- 3. Join requests (pending admin approval)
 create table if not exists public.join_requests (
@@ -54,7 +79,7 @@ create table if not exists public.join_requests (
   expires_at timestamptz not null default (now() + interval '24 hours')
 );
 
--- 4. Encrypted file metadata (actual encrypted blobs live in private Storage bucket)
+-- 4. Encrypted file metadata
 create table if not exists public.encrypted_files (
   id uuid primary key default gen_random_uuid(),
   room_id text not null references public.rooms(id) on delete cascade,
@@ -62,10 +87,12 @@ create table if not exists public.encrypted_files (
   iv text not null check (char_length(iv) between 1 and 256),
   meta_ciphertext text not null check (char_length(meta_ciphertext) between 1 and 8192),
   meta_iv text not null check (char_length(meta_iv) between 1 and 256),
-  size_bytes integer not null check (size_bytes > 0 and size_bytes <= 10485760),
+  size_bytes integer not null check (size_bytes > 0 and size_bytes <= 104857600),
   created_at timestamptz not null default now(),
   expires_at timestamptz not null default (now() + interval '24 hours')
 );
+alter table public.encrypted_files drop constraint if exists encrypted_files_size_bytes_check;
+alter table public.encrypted_files add constraint encrypted_files_size_bytes_check check (size_bytes > 0 and size_bytes <= 104857600);
 
 -- 5. Encrypted messages (server never sees plaintext)
 create table if not exists public.messages (
@@ -81,11 +108,13 @@ create table if not exists public.messages (
 );
 
 create index if not exists idx_messages_room_expires on public.messages (room_id, expires_at);
+create index if not exists idx_messages_room_sender_created on public.messages (room_id, sender_session_id, created_at desc);
 create index if not exists idx_files_room_expires on public.encrypted_files (room_id, expires_at);
 create index if not exists idx_join_requests_room_status on public.join_requests (room_id, status);
 create index if not exists idx_members_room_token on public.members (room_id, token_hash);
+create unique index if not exists idx_members_room_nick_lower on public.members (room_id, lower(btrim(nick)));
 
--- 6. Failed password attempts and temporary lockout (brute-force protection)
+-- 6. Failed password attempts and temporary lockout
 create table if not exists public.join_attempts (
   room_id text not null references public.rooms(id) on delete cascade,
   scope_key text not null check (char_length(scope_key) between 1 and 80),
@@ -112,21 +141,16 @@ revoke all on table public.encrypted_files from public, anon, authenticated;
 revoke all on table public.messages from public, anon, authenticated;
 revoke all on table public.join_attempts from public, anon, authenticated;
 
--- Drop any legacy open RLS policies (keep default-deny)
 drop policy if exists "rooms_read" on public.rooms;
 drop policy if exists "rooms_insert" on public.rooms;
 drop policy if exists "rooms_delete_rpc" on public.rooms;
-
 drop policy if exists "members_read" on public.members;
 drop policy if exists "members_insert" on public.members;
-
 drop policy if exists "join_req_read" on public.join_requests;
 drop policy if exists "join_req_insert" on public.join_requests;
-
 drop policy if exists "messages_read_active" on public.messages;
 drop policy if exists "messages_insert_active" on public.messages;
 drop policy if exists "messages_delete_rpc" on public.messages;
-
 drop policy if exists "files_read_active" on public.encrypted_files;
 drop policy if exists "files_insert_active" on public.encrypted_files;
 
@@ -147,21 +171,6 @@ $$;
 
 revoke all on function public._sessiz_sha256_hex(text) from public, anon, authenticated;
 
-create or replace function public._sessiz_is_admin(p_room_id text, p_token text)
-returns boolean
-language sql
-security definer
-set search_path = public, extensions
-as $$
-  select exists (
-    select 1 from public.rooms
-    where id = p_room_id
-      and admin_token_hash = public._sessiz_sha256_hex(p_token)
-  );
-$$;
-
-revoke all on function public._sessiz_is_admin(text, text) from public, anon, authenticated;
-
 create or replace function public._sessiz_member_session(p_room_id text, p_token text)
 returns text
 language sql
@@ -176,11 +185,97 @@ $$;
 
 revoke all on function public._sessiz_member_session(text, text) from public, anon, authenticated;
 
+create or replace function public._sessiz_is_owner(p_room_id text, p_token text)
+returns boolean
+language sql
+security definer
+set search_path = public, extensions
+as $$
+  select exists (
+    select 1 from public.rooms
+    where id = p_room_id
+      and admin_token_hash = public._sessiz_sha256_hex(p_token)
+  ) or exists (
+    select 1 from public.rooms r
+    join public.members m on m.room_id = r.id and m.session_id = r.admin_session_id
+    where r.id = p_room_id
+      and m.token_hash = public._sessiz_sha256_hex(p_token)
+  );
+$$;
+
+revoke all on function public._sessiz_is_owner(text, text) from public, anon, authenticated;
+
+-- Admin = room founder OR any promoted member with role = 'admin'
+create or replace function public._sessiz_is_admin(p_room_id text, p_token text)
+returns boolean
+language sql
+security definer
+set search_path = public, extensions
+as $$
+  select exists (
+    select 1 from public.rooms
+    where id = p_room_id
+      and admin_token_hash = public._sessiz_sha256_hex(p_token)
+  ) or exists (
+    select 1 from public.members
+    where room_id = p_room_id
+      and role = 'admin'
+      and token_hash = public._sessiz_sha256_hex(p_token)
+  );
+$$;
+
+revoke all on function public._sessiz_is_admin(text, text) from public, anon, authenticated;
+
+create or replace function public._sessiz_room_json(p_room public.rooms, p_include_verifier boolean default false)
+returns jsonb
+language sql
+immutable
+as $$
+  select case when p_include_verifier then
+    jsonb_build_object(
+      'id', p_room.id,
+      'title_ciphertext', p_room.title_ciphertext,
+      'title_iv', p_room.title_iv,
+      'salt', p_room.salt,
+      'password_verifier', p_room.password_verifier,
+      'owner_session_id', p_room.admin_session_id,
+      'created_at', p_room.created_at,
+      'settings', jsonb_build_object(
+        'max_file_mb', p_room.max_file_mb,
+        'allow_files', p_room.allow_files,
+        'allow_joins', p_room.allow_joins,
+        'slow_mode_seconds', p_room.slow_mode_seconds,
+        'max_msgs_per_window', p_room.max_msgs_per_window,
+        'password_version', p_room.password_version
+      )
+    )
+  else
+    jsonb_build_object(
+      'id', p_room.id,
+      'title_ciphertext', p_room.title_ciphertext,
+      'title_iv', p_room.title_iv,
+      'salt', p_room.salt,
+      'owner_session_id', p_room.admin_session_id,
+      'created_at', p_room.created_at,
+      'settings', jsonb_build_object(
+        'max_file_mb', p_room.max_file_mb,
+        'allow_files', p_room.allow_files,
+        'allow_joins', p_room.allow_joins,
+        'slow_mode_seconds', p_room.slow_mode_seconds,
+        'max_msgs_per_window', p_room.max_msgs_per_window,
+        'password_version', p_room.password_version
+      )
+    )
+  end;
+$$;
+
+revoke all on function public._sessiz_room_json(public.rooms, boolean) from public, anon, authenticated;
+
 -- ============================================================================
 -- Public / Token-Verified RPC Functions
 -- ============================================================================
 
--- 1. Room lookup (omits password_verifier and title to prevent offline brute-force)
+-- 1. Room lookup (omits password_verifier and title)
 create or replace function public.sessiz_lookup_room(p_room_id text)
 returns jsonb
 language plpgsql
@@ -202,12 +297,38 @@ begin
   return jsonb_build_object(
     'id', v_room.id,
     'salt', v_room.salt,
-    'created_at', v_room.created_at
+    'created_at', v_room.created_at,
+    'allow_joins', v_room.allow_joins,
+    'password_version', v_room.password_version
   );
 end;
 $$;
 
--- 2. Create a new group (atomic: inserts room + admin member together)
+-- 2. Get current room state (member or admin)
+create or replace function public.sessiz_get_room_state(p_room_id text, p_token text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_room public.rooms%rowtype;
+begin
+  if not public._sessiz_is_admin(p_room_id, coalesce(p_token, ''))
+     and public._sessiz_member_session(p_room_id, coalesce(p_token, '')) is null then
+    raise exception 'Access denied';
+  end if;
+
+  select * into v_room from public.rooms where id = p_room_id;
+  if not found then
+    return null;
+  end if;
+
+  return public._sessiz_room_json(v_room, false);
+end;
+$$;
+
+-- 3. Create a new group (atomic)
 create or replace function public.sessiz_create_room(
   p_id text,
   p_title_ciphertext text,
@@ -225,7 +346,7 @@ security definer
 set search_path = public
 as $$
 declare
-  v_nick text := btrim(coalesce(p_admin_nick, ''));
+  v_nick text := regexp_replace(btrim(coalesce(p_admin_nick, '')), '\s+', ' ', 'g');
   v_room public.rooms%rowtype;
 begin
   if p_id is null or p_id !~ '^\d{10}$' then
@@ -251,19 +372,11 @@ begin
   insert into public.members (room_id, session_id, nick, role, token_hash)
   values (p_id, p_admin_session_id, v_nick, 'admin', p_member_token_hash);
 
-  return jsonb_build_object(
-    'id', v_room.id,
-    'title_ciphertext', v_room.title_ciphertext,
-    'title_iv', v_room.title_iv,
-    'salt', v_room.salt,
-    'password_verifier', v_room.password_verifier,
-    'created_at', v_room.created_at
-  );
+  return public._sessiz_room_json(v_room, true);
 end;
 $$;
 
--- 3. Submit join request (brute-force lockout + server password_verifier verification)
--- Note: Returns JSONB instead of RAISE EXCEPTION so failed-attempt counters are not rolled back.
+-- 4. Submit join request (lockout + unique nick + allow_joins check + server password_verifier)
 create or replace function public.sessiz_submit_join_request(
   p_room_id text,
   p_session_id text,
@@ -282,7 +395,7 @@ declare
   v_max_global_attempts constant integer := 20;
   v_lock_interval constant interval := interval '15 minutes';
   v_room public.rooms%rowtype;
-  v_nick text := btrim(coalesce(p_nick, ''));
+  v_nick text := regexp_replace(btrim(coalesce(p_nick, '')), '\s+', ' ', 'g');
   v_pending_count integer := 0;
   v_client_scope text;
   v_global_scope text := '__room_global__';
@@ -303,15 +416,17 @@ begin
     return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Invalid request data.');
   end if;
 
-  -- Serialize concurrent attempts for the same room so lockout counters cannot be bypassed
   select * into v_room from public.rooms where id = p_room_id for update;
   if not found then
     return jsonb_build_object('ok', false, 'error_code', 'not_found', 'message', 'Group not found.');
   end if;
 
+  if not v_room.allow_joins then
+    return jsonb_build_object('ok', false, 'error_code', 'joins_locked', 'message', 'The admin has temporarily paused new joins for this group.');
+  end if;
+
   v_client_scope := 'cli:' || left(public._sessiz_sha256_hex(coalesce(nullif(btrim(p_client_id), ''), 'default')), 24);
 
-  -- Check existing lockouts
   select * into v_client_attempt from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
   if found and v_client_attempt.locked_until is not null and v_client_attempt.locked_until > now() then
     return jsonb_build_object(
@@ -334,7 +449,6 @@ begin
     );
   end if;
 
-  -- Wrong password: increment counters and apply 15-minute lockout if threshold reached
   if v_room.password_verifier <> p_password_verifier then
     v_next_client := coalesce(
       case when v_client_attempt.locked_until is not null and v_client_attempt.locked_until <= now() then 0 else v_client_attempt.failed_count end,
@@ -399,8 +513,28 @@ begin
     );
   end if;
 
-  -- Valid password: reset this client's failed attempt counter
   delete from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
+
+  -- Enforce unique case-insensitive nickname against active members & pending join requests
+  if exists (
+    select 1 from public.members
+    where room_id = p_room_id
+      and session_id <> p_session_id
+      and lower(btrim(nick)) = lower(v_nick)
+  ) or exists (
+    select 1 from public.join_requests
+    where room_id = p_room_id
+      and session_id <> p_session_id
+      and status = 'pending'
+      and expires_at > now()
+      and lower(btrim(nick)) = lower(v_nick)
+  ) then
+    return jsonb_build_object(
+      'ok', false,
+      'error_code', 'nick_taken',
+      'message', format('The nickname "%s" is already taken in this group. Choose another nickname.', v_nick)
+    );
+  end if;
 
   delete from public.join_requests
   where room_id = p_room_id and (expires_at <= now() or session_id = p_session_id);
@@ -428,18 +562,40 @@ begin
       'created_at', v_req.created_at,
       'expires_at', v_req.expires_at
     ),
-    'room', jsonb_build_object(
-      'id', v_room.id,
-      'title_ciphertext', v_room.title_ciphertext,
-      'title_iv', v_room.title_iv,
-      'salt', v_room.salt,
-      'created_at', v_room.created_at
-    )
+    'room', public._sessiz_room_json(v_room, false)
   );
 end;
 $$;
 
--- 4. Requester checks the status of their own join request (with member_token verification)
+-- 5. Verify rotated password for an existing member
+create or replace function public.sessiz_verify_room_password(
+  p_room_id text,
+  p_token text,
+  p_password_verifier text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_room public.rooms%rowtype;
+begin
+  if not public._sessiz_is_admin(p_room_id, coalesce(p_token, ''))
+     and public._sessiz_member_session(p_room_id, coalesce(p_token, '')) is null then
+    raise exception 'Access denied';
+  end if;
+
+  select * into v_room from public.rooms where id = p_room_id;
+  if not found or v_room.password_verifier <> p_password_verifier then
+    raise exception 'Incorrect password';
+  end if;
+
+  return public._sessiz_room_json(v_room, false);
+end;
+$$;
+
+-- 6. Requester checks own join request status
 create or replace function public.sessiz_check_join_request(
   p_room_id text,
   p_request_id uuid,
@@ -480,7 +636,7 @@ begin
 end;
 $$;
 
--- 5. Admin: list pending join requests (never returns token_hash)
+-- 7. Admin: list pending join requests
 create or replace function public.sessiz_list_pending_requests(
   p_room_id text,
   p_admin_token text
@@ -492,7 +648,7 @@ set search_path = public, extensions
 as $$
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
-    raise exception 'Only the group admin can view pending requests';
+    raise exception 'Only group admins can view pending requests';
   end if;
 
   return coalesce((
@@ -515,7 +671,7 @@ begin
 end;
 $$;
 
--- 6. Admin: approve or reject a join request
+-- 8. Admin: approve or reject a join request (re-checks unique nick)
 create or replace function public.sessiz_decide_join_request(
   p_room_id text,
   p_request_id uuid,
@@ -536,7 +692,7 @@ begin
   end if;
 
   if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
-    raise exception 'Only the group admin can approve requests';
+    raise exception 'Only group admins can approve requests';
   end if;
 
   select * into v_req from public.join_requests where id = p_request_id and room_id = p_room_id;
@@ -544,26 +700,38 @@ begin
     return false;
   end if;
 
-  update public.join_requests set status = p_decision where id = p_request_id;
-
   if p_decision = 'approved' then
     select count(*) into v_member_count from public.members where room_id = p_room_id;
     if v_member_count >= 100 then
       raise exception 'Group member limit (100) reached';
     end if;
 
+    if exists (
+      select 1 from public.members
+      where room_id = p_room_id
+        and session_id <> v_req.session_id
+        and lower(btrim(nick)) = lower(btrim(v_req.nick))
+    ) then
+      update public.join_requests set status = 'rejected' where id = p_request_id;
+      raise exception 'Nickname is already taken by an active member';
+    end if;
+
+    update public.join_requests set status = 'approved' where id = p_request_id;
+
     insert into public.members (room_id, session_id, nick, role, token_hash)
     values (p_room_id, v_req.session_id, v_req.nick, 'member', v_req.token_hash)
     on conflict (room_id, session_id) do update
       set nick = excluded.nick,
           token_hash = excluded.token_hash;
+  else
+    update public.join_requests set status = 'rejected' where id = p_request_id;
   end if;
 
   return true;
 end;
 $$;
 
--- 7. List members (admin or approved member only)
+-- 9. List members
 create or replace function public.sessiz_list_members(
   p_room_id text,
   p_token text
@@ -573,11 +741,15 @@ language plpgsql
 security definer
 set search_path = public, extensions
 as $$
+declare
+  v_owner_id text;
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_token, ''))
      and public._sessiz_member_session(p_room_id, coalesce(p_token, '')) is null then
     raise exception 'Access denied';
   end if;
+
+  select admin_session_id into v_owner_id from public.rooms where id = p_room_id;
 
   return coalesce((
     select jsonb_agg(
@@ -585,6 +757,8 @@ begin
         'session_id', m.session_id,
         'nick', m.nick,
         'role', m.role,
+        'is_owner', (m.session_id = v_owner_id),
+        'muted_until', case when m.muted_until is not null and m.muted_until > now() then m.muted_until else null end,
         'joined_at', m.joined_at
       ) order by m.joined_at asc
     )
@@ -594,7 +768,115 @@ begin
 end;
 $$;
 
--- 8. Admin: remove member from group
+-- 10. Admin: promote or demote member role
+create or replace function public.sessiz_set_member_role(
+  p_room_id text,
+  p_session_id text,
+  p_role text,
+  p_admin_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_room public.rooms%rowtype;
+  v_target public.members%rowtype;
+  v_actor_session text;
+begin
+  if p_role not in ('admin', 'member') then
+    raise exception 'Invalid role';
+  end if;
+
+  select * into v_room from public.rooms where id = p_room_id;
+  if not found or not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
+    raise exception 'Only group admins can change member roles';
+  end if;
+
+  if v_room.admin_session_id = p_session_id then
+    raise exception 'The group founder role cannot be changed';
+  end if;
+
+  select * into v_target from public.members where room_id = p_room_id and session_id = p_session_id;
+  if not found then
+    raise exception 'Member not found';
+  end if;
+
+  v_actor_session := public._sessiz_member_session(p_room_id, coalesce(p_admin_token, ''));
+  if p_role = 'member' and v_target.role = 'admin'
+     and not public._sessiz_is_owner(p_room_id, coalesce(p_admin_token, ''))
+     and v_actor_session <> p_session_id then
+    raise exception 'Only the group founder can demote another admin';
+  end if;
+
+  update public.members set role = p_role
+  where room_id = p_room_id and session_id = p_session_id
+  returning * into v_target;
+
+  return jsonb_build_object(
+    'session_id', v_target.session_id,
+    'nick', v_target.nick,
+    'role', v_target.role,
+    'is_owner', (v_target.session_id = v_room.admin_session_id),
+    'muted_until', case when v_target.muted_until is not null and v_target.muted_until > now() then v_target.muted_until else null end,
+    'joined_at', v_target.joined_at
+  );
+end;
+$$;
+
+-- 11. Admin: mute or unmute a member temporarily
+create or replace function public.sessiz_mute_member(
+  p_room_id text,
+  p_session_id text,
+  p_minutes integer,
+  p_admin_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_room public.rooms%rowtype;
+  v_target public.members%rowtype;
+  v_until timestamptz;
+begin
+  select * into v_room from public.rooms where id = p_room_id;
+  if not found or not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
+    raise exception 'Only group admins can mute members';
+  end if;
+
+  if v_room.admin_session_id = p_session_id then
+    raise exception 'The group founder cannot be muted';
+  end if;
+
+  if p_minutes is null or p_minutes <= 0 then
+    v_until := null;
+  else
+    v_until := now() + make_interval(mins => least(1440, greatest(1, p_minutes)));
+  end if;
+
+  update public.members set muted_until = v_until
+  where room_id = p_room_id and session_id = p_session_id
+  returning * into v_target;
+
+  if not found then
+    raise exception 'Member not found';
+  end if;
+
+  return jsonb_build_object(
+    'session_id', v_target.session_id,
+    'nick', v_target.nick,
+    'role', v_target.role,
+    'is_owner', (v_target.session_id = v_room.admin_session_id),
+    'muted_until', case when v_target.muted_until is not null and v_target.muted_until > now() then v_target.muted_until else null end,
+    'joined_at', v_target.joined_at
+  );
+end;
+$$;
+
+-- 12. Admin: remove member from group
 create or replace function public.sessiz_remove_member(
   p_room_id text,
   p_session_id text,
@@ -607,13 +889,19 @@ set search_path = public, extensions
 as $$
 declare
   v_room public.rooms%rowtype;
+  v_target_role text;
 begin
   select * into v_room from public.rooms where id = p_room_id;
   if not found or not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
-    raise exception 'Only the group admin can remove members';
+    raise exception 'Only group admins can remove members';
   end if;
   if v_room.admin_session_id = p_session_id then
-    raise exception 'Admin cannot remove themselves';
+    raise exception 'The group founder cannot be removed';
+  end if;
+
+  select role into v_target_role from public.members where room_id = p_room_id and session_id = p_session_id;
+  if v_target_role = 'admin' and not public._sessiz_is_owner(p_room_id, coalesce(p_admin_token, '')) then
+    raise exception 'Only the group founder can remove another admin';
   end if;
 
   delete from public.members where room_id = p_room_id and session_id = p_session_id;
@@ -621,7 +909,168 @@ begin
 end;
 $$;
 
--- 9. Read encrypted messages (admin or approved member only)
+-- 13. Admin: update room settings
+create or replace function public.sessiz_update_room_settings(
+  p_room_id text,
+  p_admin_token text,
+  p_max_file_mb integer default null,
+  p_allow_files boolean default null,
+  p_allow_joins boolean default null,
+  p_slow_mode_seconds integer default null,
+  p_max_msgs_per_window integer default null,
+  p_title_ciphertext text default null,
+  p_title_iv text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_room public.rooms%rowtype;
+begin
+  if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
+    raise exception 'Only group admins can update settings';
+  end if;
+
+  update public.rooms set
+    max_file_mb = case when p_max_file_mb is not null then least(100, greatest(1, p_max_file_mb)) else max_file_mb end,
+    allow_files = coalesce(p_allow_files, allow_files),
+    allow_joins = coalesce(p_allow_joins, allow_joins),
+    slow_mode_seconds = case when p_slow_mode_seconds is not null then least(60, greatest(0, p_slow_mode_seconds)) else slow_mode_seconds end,
+    max_msgs_per_window = case when p_max_msgs_per_window is not null then least(20, greatest(2, p_max_msgs_per_window)) else max_msgs_per_window end,
+    title_ciphertext = coalesce(nullif(p_title_ciphertext, ''), title_ciphertext),
+    title_iv = coalesce(nullif(p_title_iv, ''), title_iv)
+  where id = p_room_id
+  returning * into v_room;
+
+  if not found then
+    raise exception 'Group not found';
+  end if;
+
+  return public._sessiz_room_json(v_room, false);
+end;
+$$;
+
+-- 14. Admin: rotate room password
+create or replace function public.sessiz_rotate_password(
+  p_room_id text,
+  p_admin_token text,
+  p_salt text,
+  p_password_verifier text,
+  p_title_ciphertext text,
+  p_title_iv text,
+  p_clear_messages boolean default false
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions, storage
+as $$
+declare
+  v_room public.rooms%rowtype;
+begin
+  if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
+    raise exception 'Only group admins can change the password';
+  end if;
+
+  if p_password_verifier !~ '^[0-9a-f]{64}$' then
+    raise exception 'Invalid password verifier format';
+  end if;
+
+  update public.rooms set
+    salt = p_salt,
+    password_verifier = p_password_verifier,
+    title_ciphertext = p_title_ciphertext,
+    title_iv = p_title_iv,
+    password_version = password_version + 1
+  where id = p_room_id
+  returning * into v_room;
+
+  if not found then
+    raise exception 'Group not found';
+  end if;
+
+  delete from public.join_attempts where room_id = p_room_id;
+
+  if coalesce(p_clear_messages, false) then
+    begin
+      delete from storage.objects
+      where bucket_id = 'sessiz-files'
+        and name in (select storage_path from public.encrypted_files where room_id = p_room_id);
+    exception when others then null;
+    end;
+    delete from public.messages where room_id = p_room_id;
+    delete from public.encrypted_files where room_id = p_room_id;
+  end if;
+
+  return public._sessiz_room_json(v_room, false);
+end;
+$$;
+
+-- 15. Admin: clear all messages and files in room
+create or replace function public.sessiz_clear_messages(
+  p_room_id text,
+  p_admin_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions, storage
+as $$
+declare
+  v_msg_count integer := 0;
+  v_file_count integer := 0;
+begin
+  if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
+    raise exception 'Only group admins can clear messages';
+  end if;
+
+  delete from public.messages where room_id = p_room_id;
+  get diagnostics v_msg_count = row_count;
+
+  begin
+    delete from storage.objects
+    where bucket_id = 'sessiz-files'
+      and name in (select storage_path from public.encrypted_files where room_id = p_room_id);
+  exception when others then null;
+  end;
+
+  delete from public.encrypted_files where room_id = p_room_id;
+  get diagnostics v_file_count = row_count;
+
+  return jsonb_build_object(
+    'deleted_messages', v_msg_count,
+    'deleted_files', v_file_count
+  );
+end;
+$$;
+
+-- 16. Admin: reset failed password lockouts
+create or replace function public.sessiz_reset_lockouts(
+  p_room_id text,
+  p_admin_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_cleared integer := 0;
+begin
+  if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
+    raise exception 'Only group admins can reset lockouts';
+  end if;
+
+  delete from public.join_attempts where room_id = p_room_id;
+  get diagnostics v_cleared = row_count;
+
+  return jsonb_build_object('cleared', v_cleared);
+end;
+$$;
+
+-- 17. Read encrypted messages
 create or replace function public.sessiz_list_messages(
   p_room_id text,
   p_token text
@@ -658,7 +1107,7 @@ begin
 end;
 $$;
 
--- 10. Send encrypted message (sender_session_id derived server-side from member_token + limit = 500)
+-- 18. Send encrypted message (anti-flood, slow-mode, mute, server-derived sender_session_id)
 create or replace function public.sessiz_send_message(
   p_room_id text,
   p_member_token text,
@@ -673,12 +1122,56 @@ security definer
 set search_path = public, extensions
 as $$
 declare
-  v_sender_session_id text;
+  v_room public.rooms%rowtype;
+  v_member public.members%rowtype;
+  v_last_at timestamptz;
+  v_recent_count integer := 0;
+  v_wait_secs integer := 0;
+  v_burst_limit integer := 6;
   v_msg public.messages%rowtype;
 begin
-  v_sender_session_id := public._sessiz_member_session(p_room_id, coalesce(p_member_token, ''));
-  if v_sender_session_id is null then
+  select * into v_member from public.members
+  where room_id = p_room_id
+    and token_hash = public._sessiz_sha256_hex(coalesce(p_member_token, ''))
+  limit 1;
+
+  if not found then
     raise exception 'Admin approval is required to send messages';
+  end if;
+
+  select * into v_room from public.rooms where id = p_room_id;
+  if not found then
+    raise exception 'Group not found';
+  end if;
+
+  -- Check manual mute
+  if v_member.muted_until is not null and v_member.muted_until > now() then
+    v_wait_secs := greatest(1, ceil(extract(epoch from (v_member.muted_until - now())))::integer);
+    raise exception 'WAIT_%S: You are muted for %s seconds.', v_wait_secs, v_wait_secs;
+  end if;
+
+  -- Slow mode (members only)
+  if v_member.role <> 'admin' and v_room.slow_mode_seconds > 0 then
+    select max(created_at) into v_last_at
+    from public.messages
+    where room_id = p_room_id and sender_session_id = v_member.session_id;
+
+    if v_last_at is not null and v_last_at > now() - make_interval(secs => v_room.slow_mode_seconds) then
+      v_wait_secs := greatest(1, ceil(extract(epoch from ((v_last_at + make_interval(secs => v_room.slow_mode_seconds)) - now())))::integer);
+      raise exception 'WAIT_%S: Slow mode active. Wait %s seconds.', v_wait_secs, v_wait_secs;
+    end if;
+  end if;
+
+  -- Anti-flood burst limit (10-second sliding window)
+  select count(*) into v_recent_count
+  from public.messages
+  where room_id = p_room_id
+    and sender_session_id = v_member.session_id
+    and created_at > now() - interval '10 seconds';
+
+  v_burst_limit := case when v_member.role = 'admin' then greatest(15, v_room.max_msgs_per_window * 2) else v_room.max_msgs_per_window end;
+  if v_recent_count >= v_burst_limit then
+    raise exception 'WAIT_10S: Too many messages sent at once. Anti-flood cooldown active.';
   end if;
 
   if p_message_type not in ('text', 'file') then
@@ -692,7 +1185,6 @@ begin
     raise exception 'This file does not belong to the group or has expired';
   end if;
 
-  -- Clean up expired messages and keep at most 500 active messages per group
   delete from public.messages where room_id = p_room_id and expires_at <= now();
   delete from public.messages
   where id in (
@@ -706,7 +1198,7 @@ begin
     room_id, sender_session_id, message_type, ciphertext, iv, file_id, expires_at
   )
   values (
-    p_room_id, v_sender_session_id, p_message_type, p_ciphertext, p_iv, p_file_id, now() + interval '24 hours'
+    p_room_id, v_member.session_id, p_message_type, p_ciphertext, p_iv, p_file_id, now() + interval '24 hours'
   )
   returning * into v_msg;
 
@@ -724,7 +1216,7 @@ begin
 end;
 $$;
 
--- 11. Delete message (author or admin only)
+-- 19. Delete message (author or admin)
 create or replace function public.sessiz_delete_message(
   p_room_id text,
   p_message_id uuid,
@@ -753,7 +1245,7 @@ begin
       and session_id = v_msg.sender_session_id
       and token_hash = v_token_hash
   ) then
-    raise exception 'You can only delete your own messages unless you are the admin';
+    raise exception 'You can only delete your own messages unless you are an admin';
   end if;
 
   if v_msg.file_id is not null then
@@ -761,9 +1253,7 @@ begin
     if v_storage_path is not null then
       begin
         delete from storage.objects where bucket_id = 'sessiz-files' and name = v_storage_path;
-      exception
-        when others then
-          null;
+      exception when others then null;
       end;
     end if;
     delete from public.encrypted_files where id = v_msg.file_id;
@@ -774,7 +1264,7 @@ begin
 end;
 $$;
 
--- 12. Register encrypted file metadata (approved member only + limit = 100 files/group)
+-- 20. Register encrypted file metadata (enforces room max_file_mb & allow_files)
 create or replace function public.sessiz_register_file(
   p_room_id text,
   p_member_token text,
@@ -790,17 +1280,36 @@ security definer
 set search_path = public, extensions
 as $$
 declare
+  v_room public.rooms%rowtype;
+  v_member public.members%rowtype;
   v_file_count integer := 0;
+  v_max_bytes integer;
   v_file public.encrypted_files%rowtype;
 begin
-  if public._sessiz_member_session(p_room_id, coalesce(p_member_token, '')) is null then
+  select * into v_member from public.members
+  where room_id = p_room_id
+    and token_hash = public._sessiz_sha256_hex(coalesce(p_member_token, ''))
+  limit 1;
+
+  if not found then
     raise exception 'Admin approval is required to send files';
   end if;
+
+  if v_member.muted_until is not null and v_member.muted_until > now() then
+    raise exception 'You are muted and cannot upload files right now';
+  end if;
+
+  select * into v_room from public.rooms where id = p_room_id;
+  if not found or not v_room.allow_files then
+    raise exception 'File uploads are disabled by the group admin';
+  end if;
+
+  v_max_bytes := least(104857600, v_room.max_file_mb * 1048576);
   if p_storage_path is null or left(p_storage_path, char_length(p_room_id) + 1) <> (p_room_id || '/') then
     raise exception 'File path does not match the group';
   end if;
-  if p_size_bytes is null or p_size_bytes <= 0 or p_size_bytes > 10485760 then
-    raise exception 'File size exceeds the limit (max 10 MB)';
+  if p_size_bytes is null or p_size_bytes <= 0 or p_size_bytes > v_max_bytes then
+    raise exception 'File size exceeds the group limit (max % MB)', v_room.max_file_mb;
   end if;
 
   select count(*) into v_file_count
@@ -826,7 +1335,7 @@ begin
 end;
 $$;
 
--- 13. Read encrypted file metadata (admin or approved member only)
+-- 21. Read encrypted file metadata
 create or replace function public.sessiz_get_file_meta(
   p_room_id text,
   p_file_id uuid,
@@ -864,7 +1373,7 @@ begin
 end;
 $$;
 
--- 14. Admin: permanently delete group
+-- 22. Owner: permanently delete group
 create or replace function public.sessiz_destroy_room(
   p_room_id text,
   p_admin_token text
@@ -875,17 +1384,15 @@ security definer
 set search_path = public, extensions
 as $$
 begin
-  if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
-    raise exception 'Only the group admin can delete this group';
+  if not public._sessiz_is_owner(p_room_id, coalesce(p_admin_token, '')) then
+    raise exception 'Only the group founder can permanently delete this group';
   end if;
 
   begin
     delete from storage.objects
     where bucket_id = 'sessiz-files'
       and name in (select storage_path from public.encrypted_files where room_id = p_room_id);
-  exception
-    when others then
-      null;
+  exception when others then null;
   end;
 
   delete from public.rooms where id = p_room_id;
@@ -893,7 +1400,7 @@ begin
 end;
 $$;
 
--- 15. Auto-purge expired items after 24 hours (does not leak storage paths to clients)
+-- 23. Auto-purge expired items after 24 hours
 create or replace function public.sessiz_purge_expired()
 returns jsonb
 language plpgsql
@@ -912,9 +1419,7 @@ begin
     delete from storage.objects
     where bucket_id = 'sessiz-files'
       and name in (select storage_path from public.encrypted_files where expires_at <= now());
-  exception
-    when others then
-      null;
+  exception when others then null;
   end;
 
   delete from public.encrypted_files where expires_at <= now();
@@ -935,16 +1440,108 @@ begin
 end;
 $$;
 
+-- 24. Member: leave group voluntarily (frees nickname & transfers ownership if founder leaves)
+create or replace function public.sessiz_leave_room(
+  p_room_id text,
+  p_member_token text
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_room public.rooms%rowtype;
+  v_member public.members%rowtype;
+  v_successor public.members%rowtype;
+begin
+  select * into v_room from public.rooms where id = p_room_id for update;
+  if not found then
+    return true;
+  end if;
+
+  select * into v_member from public.members
+  where room_id = p_room_id
+    and token_hash = public._sessiz_sha256_hex(coalesce(p_member_token, ''))
+  limit 1;
+
+  if not found then
+    raise exception 'Member session not found';
+  end if;
+
+  delete from public.members
+  where room_id = p_room_id and session_id = v_member.session_id;
+
+  delete from public.join_requests
+  where room_id = p_room_id and session_id = v_member.session_id;
+
+  if v_room.admin_session_id = v_member.session_id then
+    select * into v_successor
+    from public.members
+    where room_id = p_room_id
+    order by (case when role = 'admin' then 0 else 1 end) asc, joined_at asc
+    limit 1;
+
+    if found then
+      update public.members set role = 'admin'
+      where room_id = p_room_id and session_id = v_successor.session_id;
+
+      update public.rooms set
+        admin_session_id = v_successor.session_id,
+        admin_token_hash = v_successor.token_hash
+      where id = p_room_id;
+    end if;
+  end if;
+
+  return true;
+end;
+$$;
+
+-- 25. Requester: cancel own pending join request
+create or replace function public.sessiz_cancel_join_request(
+  p_room_id text,
+  p_request_id uuid,
+  p_member_token text
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+begin
+  if p_member_token is null or char_length(p_member_token) < 16 then
+    return false;
+  end if;
+
+  delete from public.join_requests
+  where id = p_request_id
+    and room_id = p_room_id
+    and token_hash = public._sessiz_sha256_hex(p_member_token);
+
+  return true;
+end;
+$$;
+
 -- Permissions (RPC functions only)
 drop function if exists public.sessiz_submit_join_request(text, text, text, text, text);
 grant execute on function public.sessiz_lookup_room(text) to anon, authenticated;
+grant execute on function public.sessiz_get_room_state(text, text) to anon, authenticated;
 grant execute on function public.sessiz_create_room(text, text, text, text, text, text, text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_submit_join_request(text, text, text, text, text, text) to anon, authenticated;
+grant execute on function public.sessiz_verify_room_password(text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_check_join_request(text, uuid, text) to anon, authenticated;
+grant execute on function public.sessiz_cancel_join_request(text, uuid, text) to anon, authenticated;
 grant execute on function public.sessiz_list_pending_requests(text, text) to anon, authenticated;
 grant execute on function public.sessiz_decide_join_request(text, uuid, text, text) to anon, authenticated;
 grant execute on function public.sessiz_list_members(text, text) to anon, authenticated;
+grant execute on function public.sessiz_set_member_role(text, text, text, text) to anon, authenticated;
+grant execute on function public.sessiz_mute_member(text, text, integer, text) to anon, authenticated;
 grant execute on function public.sessiz_remove_member(text, text, text) to anon, authenticated;
+grant execute on function public.sessiz_leave_room(text, text) to anon, authenticated;
+grant execute on function public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text) to anon, authenticated;
+grant execute on function public.sessiz_rotate_password(text, text, text, text, text, text, boolean) to anon, authenticated;
+grant execute on function public.sessiz_clear_messages(text, text) to anon, authenticated;
+grant execute on function public.sessiz_reset_lockouts(text, text) to anon, authenticated;
 grant execute on function public.sessiz_list_messages(text, text) to anon, authenticated;
 grant execute on function public.sessiz_send_message(text, text, text, text, text, uuid) to anon, authenticated;
 grant execute on function public.sessiz_delete_message(text, uuid, text) to anon, authenticated;
@@ -971,14 +1568,13 @@ exception
 end;
 $$;
 
--- ============================================================================
--- Storage Bucket for Encrypted Files (10 MB limit, DELETE disabled)
--- ============================================================================
+-- Storage Bucket for Encrypted Files (100 MB limit, DELETE disabled)
+-- Note: Supabase Free tier caps single Storage objects at 50 MB; Pro+ supports up to 100 MB+.
 insert into storage.buckets (id, name, public, file_size_limit)
-values ('sessiz-files', 'sessiz-files', false, 10485760)
+values ('sessiz-files', 'sessiz-files', false, 104857600)
 on conflict (id) do update
   set public = false,
-      file_size_limit = 10485760;
+      file_size_limit = 104857600;
 
 drop policy if exists "sessiz_files_insert" on storage.objects;
 create policy "sessiz_files_insert" on storage.objects
@@ -996,5 +1592,4 @@ create policy "sessiz_files_select" on storage.objects
     and name ~ '^[0-9]{10}/[0-9a-f]{32,64}\.bin$'
   );
 
--- DELETE is disabled so anonymous users cannot remove other users' files
 drop policy if exists "sessiz_files_delete" on storage.objects;
