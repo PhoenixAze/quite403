@@ -128,7 +128,8 @@ async function relayFetch<T>(
   baseUrl: string,
   path: string,
   options: RequestInit = {},
-  bearerToken?: string
+  bearerToken?: string,
+  timeoutMs = 30_000
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -137,19 +138,42 @@ async function relayFetch<T>(
   if (bearerToken) {
     headers.Authorization = `Bearer ${bearerToken}`;
   }
-  const res = await fetch(`${baseUrl}${path}`, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new RelayHttpError(
-      res.status,
-      typeof data.error === 'string' ? data.error : `Server error (${res.status})`,
-      {
-        code: typeof data.code === 'string' ? data.code : undefined,
-        retryAfterSeconds: typeof data.retryAfterSeconds === 'number' ? data.retryAfterSeconds : undefined,
-      }
-    );
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const externalSignal = options.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
   }
-  return data as T;
+  try {
+    const res = await fetch(`${baseUrl}${path}`, {
+      ...options,
+      headers,
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new RelayHttpError(
+        res.status,
+        typeof data.error === 'string' ? data.error : `Server error (${res.status})`,
+        {
+          code: typeof data.code === 'string' ? data.code : undefined,
+          retryAfterSeconds: typeof data.retryAfterSeconds === 'number' ? data.retryAfterSeconds : undefined,
+        }
+      );
+    }
+    return data as T;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request timed out. Please check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 function mapRoomSettings(raw: unknown): RoomSettings {
@@ -237,14 +261,27 @@ export async function lookupRoom(
   roomId: string
 ): Promise<RoomLookupRecord | null> {
   if (config.mode === 'relay') {
-    const res = await fetch(`${config.url}/api/relay/rooms/${encodeURIComponent(roomId)}`);
-    if (res.status === 404) return null;
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(typeof data.error === 'string' ? data.error : 'Failed to look up group.');
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const res = await fetch(`${config.url}/api/relay/rooms/${encodeURIComponent(roomId)}`, {
+        signal: controller.signal,
+      });
+      if (res.status === 404) return null;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Failed to look up group.');
+      }
+      if (!data.exists || !data.room) return null;
+      return mapRoomLookupRow(data.room as Record<string, unknown>);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Request timed out while looking up the group.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
     }
-    if (!data.exists || !data.room) return null;
-    return mapRoomLookupRow(data.room as Record<string, unknown>);
   }
 
   const supabase = getSupabase(config);
@@ -984,7 +1021,8 @@ export async function uploadEncryptedFile(
           sizeBytes: params.sizeBytes,
         }),
       },
-      memberToken
+      memberToken,
+      120_000
     );
   }
 
@@ -1024,7 +1062,7 @@ export async function downloadEncryptedFile(
   if (config.mode === 'relay') {
     const res = await relayFetch<{
       file: { encryptedData: string; iv: string; metaCiphertext: string; metaIv: string };
-    }>(config.url, `/api/relay/rooms/${encodeURIComponent(roomId)}/files/${encodeURIComponent(fileId)}`, {}, token);
+    }>(config.url, `/api/relay/rooms/${encodeURIComponent(roomId)}/files/${encodeURIComponent(fileId)}`, {}, token, 120_000);
     return res.file;
   }
 

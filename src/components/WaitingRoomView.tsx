@@ -8,7 +8,7 @@ import { formatRoomId } from '../lib/validation';
 interface WaitingRoomViewProps {
   pending: PendingSession;
   onApproved: (pending: PendingSession) => void;
-  onCancel: () => void;
+  onCancel: (roomId: string) => void;
 }
 
 type WaitingState = 'pending' | 'rejected' | 'expired';
@@ -19,9 +19,11 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
   );
   const [canceling, setCanceling] = useState(false);
   const resolvedRef = useRef(false);
+  const checkingRef = useRef(false);
 
   useEffect(() => {
     resolvedRef.current = false;
+    checkingRef.current = false;
 
     if (pending.expiresAt && isExpired(pending.expiresAt)) {
       setStatus('expired');
@@ -42,24 +44,29 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
     };
 
     const runStatusCheck = async () => {
-      if (!active || resolvedRef.current) return;
+      if (!active || resolvedRef.current || checkingRef.current) return;
       if (pending.expiresAt && isExpired(pending.expiresAt)) {
         resolvedRef.current = true;
         setStatus('expired');
         return;
       }
-      const result = await fetchJoinRequestStatus(
-        pending.server,
-        pending.room.id,
-        pending.requestId,
-        pending.memberToken
-      );
-      if (!active || resolvedRef.current) return;
-      if (result.state === 'ok') {
-        handleDecision(result.request.status);
-      } else if (result.state === 'not_found') {
-        resolvedRef.current = true;
-        setStatus('expired');
+      checkingRef.current = true;
+      try {
+        const result = await fetchJoinRequestStatus(
+          pending.server,
+          pending.room.id,
+          pending.requestId,
+          pending.memberToken
+        );
+        if (!active || resolvedRef.current) return;
+        if (result.state === 'ok') {
+          handleDecision(result.request.status);
+        } else if (result.state === 'not_found') {
+          resolvedRef.current = true;
+          setStatus('expired');
+        }
+      } finally {
+        checkingRef.current = false;
       }
     };
 
@@ -81,17 +88,27 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
       }
     );
 
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void runStatusCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     // Lightweight check on mount in case admin approved/rejected while app was closed
     void runStatusCheck();
 
     // Periodic reconciliation fallback if SSE/Realtime reconnects
     const checkTimer = setInterval(() => {
-      void runStatusCheck();
+      if (document.visibilityState === 'visible') {
+        void runStatusCheck();
+      }
     }, 4000);
 
     return () => {
       active = false;
       clearInterval(checkTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
       unsubscribe();
     };
   }, [pending, onApproved]);
@@ -112,7 +129,7 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
         // Exit locally even if request already expired/rejected
       }
     }
-    onCancel();
+    onCancel(pending.room.id);
   };
 
   const title =

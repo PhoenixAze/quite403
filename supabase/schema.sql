@@ -1147,7 +1147,7 @@ begin
   -- Check manual mute
   if v_member.muted_until is not null and v_member.muted_until > now() then
     v_wait_secs := greatest(1, ceil(extract(epoch from (v_member.muted_until - now())))::integer);
-    raise exception 'WAIT_%S: You are muted for %s seconds.', v_wait_secs, v_wait_secs;
+    raise exception 'WAIT_%S: You are muted for % seconds.', v_wait_secs, v_wait_secs;
   end if;
 
   -- Slow mode (members only)
@@ -1158,7 +1158,7 @@ begin
 
     if v_last_at is not null and v_last_at > now() - make_interval(secs => v_room.slow_mode_seconds) then
       v_wait_secs := greatest(1, ceil(extract(epoch from ((v_last_at + make_interval(secs => v_room.slow_mode_seconds)) - now())))::integer);
-      raise exception 'WAIT_%S: Slow mode active. Wait %s seconds.', v_wait_secs, v_wait_secs;
+      raise exception 'WAIT_%S: Slow mode active. Wait % seconds.', v_wait_secs, v_wait_secs;
     end if;
   end if;
 
@@ -1381,7 +1381,7 @@ create or replace function public.sessiz_destroy_room(
 returns boolean
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = public, extensions, storage
 as $$
 begin
   if not public._sessiz_is_owner(p_room_id, coalesce(p_admin_token, '')) then

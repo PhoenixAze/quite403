@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ActiveSession, PendingSession, PublicRoomRecord, ServerConfig } from './types';
 import { EntryView } from './components/EntryView';
 import { WaitingRoomView } from './components/WaitingRoomView';
@@ -35,6 +35,11 @@ export default function App() {
   const [readmeAcknowledged, setReadmeAcknowledged] = useState(false);
   const [roomMeta, setRoomMeta] = useState<Record<string, RoomMeta>>({});
   const [exitBanner, setExitBanner] = useState<string | null>(null);
+
+  const roomsRef = useRef<RestoredSession[]>(rooms);
+  useEffect(() => {
+    roomsRef.current = rooms;
+  }, [rooms]);
 
   useEffect(() => {
     let active = true;
@@ -168,12 +173,32 @@ export default function App() {
     (roomId: string, meta: { title?: string; pendingAdminCount?: number; unreadDelta?: number }) => {
       setRoomMeta((prev) => {
         const current = prev[roomId] ?? { unreadCount: 0, pendingAdminCount: 0 };
+        const nextTitle = meta.title !== undefined ? meta.title : current.title;
+        const nextPending =
+          meta.pendingAdminCount !== undefined ? meta.pendingAdminCount : current.pendingAdminCount;
+        const nextUnread = current.unreadCount + (meta.unreadDelta ?? 0);
+        if (
+          prev[roomId] !== undefined &&
+          nextTitle === current.title &&
+          nextPending === current.pendingAdminCount &&
+          nextUnread === current.unreadCount
+        ) {
+          return prev;
+        }
+        if (
+          prev[roomId] === undefined &&
+          nextTitle === undefined &&
+          nextPending === 0 &&
+          nextUnread === 0
+        ) {
+          return prev;
+        }
         return {
           ...prev,
           [roomId]: {
-            title: meta.title ?? current.title,
-            pendingAdminCount: meta.pendingAdminCount ?? current.pendingAdminCount,
-            unreadCount: current.unreadCount + (meta.unreadDelta ?? 0),
+            title: nextTitle,
+            pendingAdminCount: nextPending,
+            unreadCount: nextUnread,
           },
         };
       });
@@ -183,26 +208,22 @@ export default function App() {
 
   const handleExitRoom = useCallback((roomId: string, reason?: string) => {
     clearSavedSession(roomId);
+    const remaining = roomsRef.current.filter((item) => getRoomId(item) !== roomId);
+    roomsRef.current = remaining;
+    setRooms(remaining);
     setRoomMeta((prev) => {
+      if (!(roomId in prev)) return prev;
       const next = { ...prev };
       delete next[roomId];
       return next;
     });
-    setRooms((prev) => {
-      const remaining = prev.filter((item) => getRoomId(item) !== roomId);
-      setActiveRoomId((currActive) => {
-        if (currActive !== roomId) return currActive;
-        if (remaining.length > 0) {
-          return getRoomId(remaining[0]);
-        }
-        setShowingEntry(true);
-        return null;
-      });
-      if (remaining.length === 0) {
-        setShowingEntry(true);
-      }
-      return remaining;
+    setActiveRoomId((currActive) => {
+      if (currActive !== roomId) return currActive;
+      return remaining.length > 0 ? getRoomId(remaining[0]) : null;
     });
+    if (remaining.length === 0) {
+      setShowingEntry(true);
+    }
     if (reason) {
       setExitBanner(reason);
     }
@@ -293,15 +314,15 @@ export default function App() {
                 <WaitingRoomView
                   pending={entry.pending}
                   onApproved={handleApproved}
-                  onCancel={() => handleExitRoom(id)}
+                  onCancel={handleExitRoom}
                 />
               ) : (
                 <ChatRoomView
                   session={entry.session}
                   isActiveTab={isVisible}
                   onSessionUpdated={handleSessionUpdated}
-                  onRoomMetaUpdate={(meta) => handleRoomMetaUpdate(id, meta)}
-                  onExit={(reason) => handleExitRoom(id, reason)}
+                  onRoomMetaUpdate={handleRoomMetaUpdate}
+                  onExit={handleExitRoom}
                 />
               )}
             </div>

@@ -76,32 +76,32 @@ export async function deriveRoomCrypto(
     ['deriveKey', 'deriveBits']
   );
 
-  // Key for AES-GCM encryption
-  const key = await globalThis.crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: saltBytes,
-      iterations: PBKDF2_ITERATIONS,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    extractable,
-    ['encrypt', 'decrypt']
-  );
-
-  // Separate domain-separated verifier hash so password check never exposes the encryption key
+  // Derive AES-GCM key and domain-separated verifier hash concurrently
   const verifySalt = encoder.encode(`${saltBase64}:sessiz-verify-v1`);
-  const verifyBits = await globalThis.crypto.subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      salt: verifySalt,
-      iterations: PBKDF2_ITERATIONS,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    256
-  );
+  const [key, verifyBits] = await Promise.all([
+    globalThis.crypto.subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: saltBytes,
+        iterations: PBKDF2_ITERATIONS,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      { name: 'AES-GCM', length: 256 },
+      extractable,
+      ['encrypt', 'decrypt']
+    ),
+    globalThis.crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: verifySalt,
+        iterations: PBKDF2_ITERATIONS,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      256
+    ),
+  ]);
   const passwordVerifier = bytesToHex(new Uint8Array(verifyBits));
 
   // Public short fingerprint derived from SHA-256(verifier) for out-of-band check

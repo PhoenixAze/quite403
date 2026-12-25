@@ -85,11 +85,216 @@ interface ChatRoomViewProps {
   session: ActiveSession;
   isActiveTab?: boolean;
   onSessionUpdated?: (next: ActiveSession) => void;
-  onRoomMetaUpdate?: (meta: { title?: string; pendingAdminCount?: number; unreadDelta?: number }) => void;
-  onExit: (reason?: string) => void;
+  onRoomMetaUpdate?: (
+    roomId: string,
+    meta: { title?: string; pendingAdminCount?: number; unreadDelta?: number }
+  ) => void;
+  onExit: (roomId: string, reason?: string) => void;
 }
 
 const GROUP_WINDOW_MS = 3 * 60 * 1000;
+
+function areSettingsEqual(a: RoomSettings, b: RoomSettings): boolean {
+  return (
+    a.maxFileMb === b.maxFileMb &&
+    a.allowFiles === b.allowFiles &&
+    a.allowJoins === b.allowJoins &&
+    a.slowModeSeconds === b.slowModeSeconds &&
+    a.maxMsgsPerWindow === b.maxMsgsPerWindow &&
+    a.passwordVersion === b.passwordVersion
+  );
+}
+
+interface ChatMessageItemProps {
+  msg: ChatMessageView;
+  isOwn: boolean;
+  sameSenderAsPrev: boolean;
+  canDelete: boolean;
+  isSenderAdmin: boolean;
+  expiring: boolean;
+  remainingTtl: string;
+  previewUrl?: string;
+  isDownloading: boolean;
+  onDelete: (msgId: string) => void;
+  onDownload: (msg: ChatMessageView) => void;
+}
+
+const ChatMessageItem = React.memo(function ChatMessageItem({
+  msg,
+  isOwn,
+  sameSenderAsPrev,
+  canDelete,
+  isSenderAdmin,
+  expiring,
+  remainingTtl,
+  previewUrl,
+  isDownloading,
+  onDelete,
+  onDownload,
+}: ChatMessageItemProps) {
+  return (
+    <article
+      data-testid="chat-message"
+      className={`group flex items-end gap-2.5 ${
+        isOwn ? 'justify-end' : 'justify-start'
+      } ${sameSenderAsPrev ? 'mt-0.5' : 'mt-4 first:mt-0'}`}
+    >
+      {/* Others' avatar column */}
+      {!isOwn && (
+        <div className="w-7 shrink-0 flex items-end justify-center">
+          {!sameSenderAsPrev && (
+            <span
+              aria-hidden="true"
+              className="w-7 h-7 rounded-full bg-[#1a1a21] border border-[#2a2a33] text-[10px] font-semibold text-[#c9c9d1] flex items-center justify-center"
+            >
+              {getNickInitials(msg.senderNick)}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Delete button on left for own messages */}
+      {isOwn && canDelete && (
+        <button
+          type="button"
+          onClick={() => onDelete(msg.id)}
+          aria-label="Delete message now"
+          className="mb-1.5 p-1 rounded text-[#6c6c76] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#d85c5c] transition-opacity shrink-0"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      )}
+
+      <div
+        className={`flex flex-col min-w-0 max-w-[min(78%,680px)] ${
+          isOwn ? 'items-end' : 'items-start'
+        }`}
+      >
+        {!sameSenderAsPrev && !isOwn && (
+          <div className="flex items-center gap-1.5 px-1 pb-1 text-xs">
+            <span className="font-semibold text-[#d6d6de] truncate">
+              {msg.senderNick}
+            </span>
+            {isSenderAdmin && (
+              <span className="text-[11px] text-[#9a9aa4]">· admin</span>
+            )}
+          </div>
+        )}
+
+        <div
+          className={`px-3.5 py-2.5 space-y-2 ${
+            isOwn
+              ? 'bg-[#dcdce2] text-[#0c0c0e] rounded-2xl rounded-br-sm'
+              : 'bg-[#15151a] border border-[#24242c] text-[#ededef] rounded-2xl rounded-bl-sm'
+          }`}
+        >
+          {msg.messageType === 'text' ? (
+            <p
+              className={`text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                msg.decryptFailed
+                  ? isOwn
+                    ? 'text-[#7c4e12] italic'
+                    : 'text-[#d2943a] italic'
+                  : ''
+              }`}
+            >
+              {msg.text}
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              <div
+                className={`flex items-center justify-between gap-4 rounded-xl px-3 py-2 border ${
+                  isOwn
+                    ? 'bg-[#cdced7] border-[#b4b6c3]'
+                    : 'bg-[#0c0c0e] border-[#26262f]'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <FileText
+                    className={`w-4 h-4 shrink-0 ${
+                      isOwn ? 'text-[#3c3c46]' : 'text-[#9a9aa4]'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <p
+                      className={`text-xs font-semibold truncate ${
+                        isOwn ? 'text-[#0c0c0e]' : 'text-[#ededef]'
+                      }`}
+                    >
+                      {msg.fileMeta?.name ?? msg.text}
+                    </p>
+                    <p
+                      className={`text-[11px] font-mono tabular-nums ${
+                        isOwn ? 'text-[#484852]' : 'text-[#6c6c76]'
+                      }`}
+                    >
+                      Encrypted file
+                      {msg.fileMeta ? ` · ${formatBytes(msg.fileMeta.size)}` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isDownloading}
+                  onClick={() => onDownload(msg)}
+                  className={`h-7 px-2.5 inline-flex items-center gap-1 rounded-md text-xs font-medium transition-colors shrink-0 whitespace-nowrap ${
+                    isOwn
+                      ? 'bg-[#0c0c0e] text-[#ededef] hover:bg-[#1f1f26]'
+                      : 'border border-[#2e2e38] bg-[#17171b] text-[#ededef] hover:border-[#4a4a56]'
+                  }`}
+                >
+                  <Download className="w-3 h-3" aria-hidden="true" />
+                  {isDownloading ? 'Decrypting...' : 'Download'}
+                </button>
+              </div>
+              {previewUrl && (
+                <img
+                  src={previewUrl}
+                  alt={msg.fileMeta?.name ?? 'Decrypted image'}
+                  className="max-h-72 rounded-xl border border-[#232329] object-contain"
+                />
+              )}
+            </div>
+          )}
+
+          <div
+            className={`flex items-center justify-end gap-1.5 text-[10px] font-mono tabular-nums leading-none ${
+              isOwn ? 'text-[#50505c]' : 'text-[#6c6c76]'
+            }`}
+          >
+            <time>{formatClockTime(msg.createdAt)}</time>
+            <span aria-hidden="true">·</span>
+            <span
+              className={
+                expiring
+                  ? isOwn
+                    ? 'text-[#92580e] font-semibold'
+                    : 'text-[#d2943a]'
+                  : ''
+              }
+              title="Time remaining until 24-hour auto-deletion"
+            >
+              {remainingTtl}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Delete button on right for others' messages (admin only) */}
+      {!isOwn && canDelete && (
+        <button
+          type="button"
+          onClick={() => onDelete(msg.id)}
+          aria-label="Delete message now"
+          className="mb-1.5 p-1 rounded text-[#6c6c76] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#d85c5c] transition-opacity shrink-0"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      )}
+    </article>
+  );
+});
 
 export function ChatRoomView({
   session,
@@ -128,13 +333,24 @@ export function ChatRoomView({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const streamRef = useRef<HTMLElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const previewUrlsRef = useRef<Record<string, string>>({});
   const noticeTimerRef = useRef<number | null>(null);
   const isActiveTabRef = useRef(isActiveTab);
   const sessionRef = useRef(session);
+  const roomTitleRef = useRef(session.roomTitle);
   const lastLocalSendMsRef = useRef(0);
   const leavingSelfRef = useRef(false);
+  const decryptCacheRef = useRef<WeakMap<CryptoKey, Map<string, ChatMessageView>>>(new WeakMap());
+  const knownMessageIdsRef = useRef<Set<string>>(new Set());
+  const syncInFlightRef = useRef(false);
+  const syncSeqRef = useRef(0);
+  const clearEpochRef = useRef(0);
+  const hasInitialScrolledRef = useRef(false);
+  const onExitRef = useRef(onExit);
+  const onSessionUpdatedRef = useRef(onSessionUpdated);
+  const onRoomMetaUpdateRef = useRef(onRoomMetaUpdate);
 
   useEffect(() => {
     isActiveTabRef.current = isActiveTab;
@@ -144,6 +360,22 @@ export function ChatRoomView({
     sessionRef.current = session;
   }, [session]);
 
+  useEffect(() => {
+    roomTitleRef.current = roomTitle;
+  }, [roomTitle]);
+
+  useEffect(() => {
+    onExitRef.current = onExit;
+  }, [onExit]);
+
+  useEffect(() => {
+    onSessionUpdatedRef.current = onSessionUpdated;
+  }, [onSessionUpdated]);
+
+  useEffect(() => {
+    onRoomMetaUpdateRef.current = onRoomMetaUpdate;
+  }, [onRoomMetaUpdate]);
+
   const selfMember = useMemo(
     () => members.find((m) => m.sessionId === session.sessionId),
     [members, session.sessionId]
@@ -151,6 +383,14 @@ export function ChatRoomView({
   const isOwner = Boolean(session.isOwner || session.adminToken || selfMember?.isOwner);
   const isAdmin = Boolean(session.role === 'admin' || session.adminToken || selfMember?.role === 'admin');
   const authAdminToken = session.adminToken ?? session.memberToken;
+
+  const adminSessionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of members) {
+      if (m.role === 'admin') set.add(m.sessionId);
+    }
+    return set;
+  }, [members]);
 
   const selfMutedUntilMs = selfMember?.mutedUntil ? Date.parse(selfMember.mutedUntil) : 0;
   const effectiveCooldownMs = Math.max(
@@ -160,14 +400,19 @@ export function ChatRoomView({
   const cooldownRemainingSec = effectiveCooldownMs > nowMs ? Math.ceil((effectiveCooldownMs - nowMs) / 1000) : 0;
   const maxFileBytes = settings.maxFileMb * 1024 * 1024;
 
+  const hasFastTickNeed = useMemo(() => {
+    if (effectiveCooldownMs > nowMs) return true;
+    return messages.some((m) => isExpiringSoon(m.expiresAt, nowMs));
+  }, [effectiveCooldownMs, messages, nowMs]);
+
   useEffect(() => {
     previewUrlsRef.current = previewUrls;
   }, [previewUrls]);
 
   useEffect(() => {
     if (!isAdmin) return;
-    onRoomMetaUpdate?.({ pendingAdminCount: pendingRequests.length });
-  }, [isAdmin, pendingRequests.length, onRoomMetaUpdate]);
+    onRoomMetaUpdateRef.current?.(session.roomId, { pendingAdminCount: pendingRequests.length });
+  }, [isAdmin, pendingRequests.length, session.roomId]);
 
   const revokePreviewUrl = useCallback((msgId: string) => {
     setPreviewUrls((prev) => {
@@ -192,11 +437,19 @@ export function ChatRoomView({
   }, []);
 
   const decryptMessageRecord = useCallback(
-    async (record: EncryptedMessageRecord): Promise<ChatMessageView> => {
+    async (record: EncryptedMessageRecord, key: CryptoKey): Promise<ChatMessageView> => {
+      let keyCache = decryptCacheRef.current.get(key);
+      if (!keyCache) {
+        keyCache = new Map<string, ChatMessageView>();
+        decryptCacheRef.current.set(key, keyCache);
+      }
+      const cached = keyCache.get(record.id);
+      if (cached) return cached;
+
       try {
-        const plainJson = await decryptText(session.key, record.ciphertext, record.iv);
+        const plainJson = await decryptText(key, record.ciphertext, record.iv);
         const parsed = JSON.parse(plainJson) as DecryptedMessagePayload;
-        return {
+        const view: ChatMessageView = {
           id: record.id,
           senderSessionId: record.senderSessionId,
           senderNick: parsed.senderNick || 'Anonymous',
@@ -207,6 +460,8 @@ export function ChatRoomView({
           createdAt: record.createdAt,
           expiresAt: record.expiresAt,
         };
+        keyCache.set(record.id, view);
+        return view;
       } catch {
         return {
           id: record.id,
@@ -221,47 +476,47 @@ export function ChatRoomView({
         };
       }
     },
-    [session.key]
+    []
   );
 
-  const applyRoomStateUpdate = useCallback(
-    async (room: PublicRoomRecord) => {
-      const nextSettings = room.settings ?? { ...DEFAULT_ROOM_SETTINGS };
-      setSettings(nextSettings);
-      if (room.salt) {
-        setRoomSalt(room.salt);
-      }
+  const applyRoomStateUpdate = useCallback(async (room: PublicRoomRecord) => {
+    const nextSettings = room.settings ?? { ...DEFAULT_ROOM_SETTINGS };
+    setSettings((prev) => (areSettingsEqual(prev, nextSettings) ? prev : nextSettings));
+    if (room.salt) {
+      setRoomSalt((prev) => (prev === room.salt ? prev : room.salt));
+    }
 
-      const currentPwVer = sessionRef.current.passwordVersion ?? 1;
-      if (nextSettings.passwordVersion > currentPwVer) {
-        setNeedsReauth(true);
-      } else {
-        setNeedsReauth(false);
-        if (room.titleCiphertext && room.titleIv) {
-          try {
-            const decryptedTitle = await decryptText(
-              sessionRef.current.key,
-              room.titleCiphertext,
-              room.titleIv
-            );
-            if (decryptedTitle) {
+    const currentPwVer = sessionRef.current.passwordVersion ?? 1;
+    if (nextSettings.passwordVersion > currentPwVer) {
+      setNeedsReauth(true);
+    } else {
+      setNeedsReauth(false);
+      if (room.titleCiphertext && room.titleIv) {
+        try {
+          const decryptedTitle = await decryptText(
+            sessionRef.current.key,
+            room.titleCiphertext,
+            room.titleIv
+          );
+          if (decryptedTitle) {
+            if (decryptedTitle !== roomTitleRef.current) {
               setRoomTitle(decryptedTitle);
-              onRoomMetaUpdate?.({ title: decryptedTitle });
-              if (decryptedTitle !== sessionRef.current.roomTitle) {
-                onSessionUpdated?.({ ...sessionRef.current, roomTitle: decryptedTitle });
-              }
+              roomTitleRef.current = decryptedTitle;
+              onRoomMetaUpdateRef.current?.(sessionRef.current.roomId, { title: decryptedTitle });
             }
-          } catch {
-            // Key mismatch indicates password was rotated
-            if (nextSettings.passwordVersion !== currentPwVer) {
-              setNeedsReauth(true);
+            if (decryptedTitle !== sessionRef.current.roomTitle) {
+              onSessionUpdatedRef.current?.({ ...sessionRef.current, roomTitle: decryptedTitle });
             }
+          }
+        } catch {
+          // Key mismatch indicates password was rotated
+          if (nextSettings.passwordVersion !== currentPwVer) {
+            setNeedsReauth(true);
           }
         }
       }
-    },
-    [onRoomMetaUpdate, onSessionUpdated]
-  );
+    }
+  }, []);
 
   // Clean up object URLs & timers
   useEffect(() => {
@@ -275,25 +530,29 @@ export function ChatRoomView({
     };
   }, []);
 
-  // Tick every second for TTL countdowns & anti-flood cooldowns
+  // Adaptive tick for TTL countdowns & anti-flood cooldowns
   useEffect(() => {
+    const intervalMs = hasFastTickNeed ? 1000 : 15_000;
     const timer = setInterval(() => {
       const current = Date.now();
-      setNowMs(current);
+      if (isActiveTabRef.current || hasFastTickNeed) {
+        setNowMs(current);
+      }
       setCooldownUntilMs((prev) => (prev && prev <= current ? null : prev));
       setMessages((prev) => {
         const expired = prev.filter((m) => isExpired(m.expiresAt, current));
         if (expired.length === 0) return prev;
         for (const msg of expired) {
+          knownMessageIdsRef.current.delete(msg.id);
           if (previewUrlsRef.current[msg.id]) {
             revokePreviewUrl(msg.id);
           }
         }
         return prev.filter((m) => !isExpired(m.expiresAt, current));
       });
-    }, 1000);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [revokePreviewUrl]);
+  }, [hasFastTickNeed, revokePreviewUrl]);
 
   // Keep textarea auto-sized neatly on desktop
   useEffect(() => {
@@ -303,36 +562,58 @@ export function ChatRoomView({
     el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
   }, [draft]);
 
-  // Initial load + real-time subscription + role sync
+  // Initial load + real-time subscription + role sync (scoped strictly to room identity & key)
   useEffect(() => {
     let active = true;
+    const activeKey = session.key;
+    const roomId = session.roomId;
+    const serverConfig = session.server;
+    const mySessionId = session.sessionId;
+    const memberToken = session.memberToken;
+    const adminToken = session.adminToken;
 
-    async function syncRoomState(showLoader: boolean) {
+    hasInitialScrolledRef.current = false;
+
+    async function syncRoomState(showLoader: boolean, checkLookup: boolean) {
+      if (!showLoader && syncInFlightRef.current) return;
+      const seq = ++syncSeqRef.current;
+      const startClearEpoch = clearEpochRef.current;
+      syncInFlightRef.current = true;
       if (showLoader) setLoading(true);
       try {
-        const existingRoom = await lookupRoom(session.server, session.roomId);
-        if (!active) return;
-        if (!existingRoom) {
-          onExit('This group no longer exists or has been deleted.');
-          return;
+        if (checkLookup) {
+          const existingRoom = await lookupRoom(serverConfig, roomId);
+          if (!active || seq !== syncSeqRef.current) return;
+          if (!existingRoom) {
+            onExitRef.current(roomId, 'This group no longer exists or has been deleted.');
+            return;
+          }
         }
 
         const [rawMessages, initialMembers, roomState] = await Promise.all([
-          fetchMessages(session.server, session.roomId, session.memberToken),
-          fetchMembers(session.server, session.roomId, session.memberToken),
-          fetchRoomState(session.server, session.roomId, session.memberToken).catch(() => null),
+          fetchMessages(serverConfig, roomId, memberToken),
+          fetchMembers(serverConfig, roomId, memberToken),
+          fetchRoomState(serverConfig, roomId, memberToken).catch(() => null),
         ]);
-        if (!active) return;
+        if (!active || seq !== syncSeqRef.current) return;
 
-        const me = initialMembers.find((m) => m.sessionId === session.sessionId);
+        const me = initialMembers.find((m) => m.sessionId === mySessionId);
         if (!me) {
-          onExit('You are no longer a member of this group. Encryption key cleared.');
+          if (initialMembers.length === 0 && !checkLookup) {
+            const exists = await lookupRoom(serverConfig, roomId).catch(() => null);
+            if (!active || seq !== syncSeqRef.current) return;
+            if (!exists) {
+              onExitRef.current(roomId, 'This group no longer exists or has been deleted.');
+              return;
+            }
+          }
+          onExitRef.current(roomId, 'You are no longer a member of this group. Encryption key cleared.');
           return;
         }
 
         // Sync role changes (e.g. promoted to co-admin or demoted)
         if (me.role !== sessionRef.current.role || Boolean(me.isOwner) !== Boolean(sessionRef.current.isOwner)) {
-          onSessionUpdated?.({
+          onSessionUpdatedRef.current?.({
             ...sessionRef.current,
             role: me.role,
             isOwner: me.isOwner,
@@ -343,83 +624,161 @@ export function ChatRoomView({
           await applyRoomStateUpdate(roomState);
         }
 
+        const validRaw = rawMessages.filter((m) => !isExpired(m.expiresAt));
         const decrypted = await Promise.all(
-          rawMessages.filter((m) => !isExpired(m.expiresAt)).map(decryptMessageRecord)
+          validRaw.map((m) => decryptMessageRecord(m, activeKey))
         );
-        if (!active) return;
-        setMessages(decrypted);
-        setMembers(initialMembers);
+        if (!active || seq !== syncSeqRef.current) return;
 
-        if (me.role === 'admin' || sessionRef.current.adminToken) {
+        if (clearEpochRef.current === startClearEpoch) {
+          setMessages((prev) => {
+            // Preserve any message sent locally while this snapshot was in flight
+            const incomingIds = new Set(decrypted.map((m) => m.id));
+            const next = [...decrypted];
+            if (!showLoader) {
+              for (const existing of prev) {
+                if (
+                  !incomingIds.has(existing.id) &&
+                  !isExpired(existing.expiresAt) &&
+                  existing.senderSessionId === mySessionId &&
+                  Date.now() - Date.parse(existing.createdAt) < 15_000
+                ) {
+                  next.push(existing);
+                }
+              }
+            }
+            next.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+
+            // Avoid state update if message list is identical
+            if (
+              prev.length === next.length &&
+              prev.every((m, idx) => m === next[idx] || (m.id === next[idx].id && m.decryptFailed === next[idx].decryptFailed))
+            ) {
+              return prev;
+            }
+
+            if (!showLoader && !isActiveTabRef.current) {
+              let unreadDelta = 0;
+              for (const m of next) {
+                if (!knownMessageIdsRef.current.has(m.id) && m.senderSessionId !== mySessionId) {
+                  unreadDelta += 1;
+                }
+              }
+              if (unreadDelta > 0) {
+                onRoomMetaUpdateRef.current?.(roomId, { unreadDelta });
+              }
+            }
+            knownMessageIdsRef.current = new Set(next.map((m) => m.id));
+            return next;
+          });
+        }
+
+        setMembers((prev) => {
+          if (
+            prev.length === initialMembers.length &&
+            prev.every(
+              (m, i) =>
+                m.sessionId === initialMembers[i].sessionId &&
+                m.role === initialMembers[i].role &&
+                Boolean(m.isOwner) === Boolean(initialMembers[i].isOwner) &&
+                m.mutedUntil === initialMembers[i].mutedUntil &&
+                m.nick === initialMembers[i].nick
+            )
+          ) {
+            return prev;
+          }
+          return initialMembers;
+        });
+
+        if (me.role === 'admin' || adminToken) {
           const reqs = await fetchPendingRequests(
-            session.server,
-            session.roomId,
-            sessionRef.current.adminToken ?? session.memberToken
-          ).catch(() => []);
-          if (active) setPendingRequests(reqs);
+            serverConfig,
+            roomId,
+            adminToken ?? memberToken
+          ).catch(() => null);
+          if (active && seq === syncSeqRef.current && reqs !== null) {
+            setPendingRequests((prev) => {
+              if (
+                prev.length === reqs.length &&
+                prev.every((r, i) => r.id === reqs[i].id && r.status === reqs[i].status)
+              ) {
+                return prev;
+              }
+              return reqs;
+            });
+          }
         } else {
-          setPendingRequests([]);
+          setPendingRequests((prev) => (prev.length === 0 ? prev : []));
         }
       } catch (err) {
         if (active && showLoader) {
           showNotice('error', err instanceof Error ? err.message : 'Failed to load group data.');
         }
       } finally {
+        syncInFlightRef.current = false;
         if (active && showLoader) setLoading(false);
       }
     }
 
-    void syncRoomState(true);
+    void syncRoomState(true, true);
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void syncRoomState(false);
+        void syncRoomState(false, false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
     const syncTimer =
-      session.server.mode === 'supabase'
+      serverConfig.mode === 'supabase'
         ? window.setInterval(() => {
             if (document.visibilityState === 'visible') {
-              void syncRoomState(false);
+              void syncRoomState(false, false);
             }
           }, 3000)
         : null;
 
     const unsubscribe = subscribeToRoom(
-      session.server,
-      session.roomId,
-      { token: session.adminToken ?? session.memberToken },
+      serverConfig,
+      roomId,
+      { token: adminToken ?? memberToken },
       {
         onMessageCreated: (record) => {
           if (isExpired(record.expiresAt)) return;
-          void decryptMessageRecord(record).then((view) => {
+          void decryptMessageRecord(record, activeKey).then((view) => {
             if (!active) return;
-            let added = false;
+            const isNew = !knownMessageIdsRef.current.has(view.id);
+            if (isNew) {
+              knownMessageIdsRef.current.add(view.id);
+            }
             setMessages((prev) => {
               if (prev.some((m) => m.id === view.id)) return prev;
-              added = true;
               return [...prev, view];
             });
-            if (added && !isActiveTabRef.current && record.senderSessionId !== session.sessionId) {
-              onRoomMetaUpdate?.({ unreadDelta: 1 });
+            if (isNew && !isActiveTabRef.current && record.senderSessionId !== mySessionId) {
+              onRoomMetaUpdateRef.current?.(roomId, { unreadDelta: 1 });
             }
           });
         },
         onMessageDeleted: (id) => {
           if (!active) return;
+          knownMessageIdsRef.current.delete(id);
           revokePreviewUrl(id);
           setMessages((prev) => prev.filter((m) => m.id !== id));
         },
         onMessagesPurged: (ids) => {
           if (!active) return;
           const idSet = new Set(ids);
-          for (const id of ids) revokePreviewUrl(id);
+          for (const id of ids) {
+            knownMessageIdsRef.current.delete(id);
+            revokePreviewUrl(id);
+          }
           setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
         },
         onMessagesCleared: () => {
           if (!active) return;
+          clearEpochRef.current += 1;
+          knownMessageIdsRef.current.clear();
           for (const url of Object.values(previewUrlsRef.current)) {
             URL.revokeObjectURL(url);
           }
@@ -453,7 +812,7 @@ export function ChatRoomView({
         onMemberUpdated: (member) => {
           if (!active) return;
           setMembers((prev) => prev.map((m) => (m.sessionId === member.sessionId ? member : m)));
-          if (member.sessionId === session.sessionId) {
+          if (member.sessionId === mySessionId) {
             const roleChanged = member.role !== sessionRef.current.role;
             if (roleChanged) {
               showNotice(
@@ -462,7 +821,7 @@ export function ChatRoomView({
                   ? 'You were promoted to group admin.'
                   : 'Your admin role was removed.'
               );
-              onSessionUpdated?.({
+              onSessionUpdatedRef.current?.({
                 ...sessionRef.current,
                 role: member.role,
                 isOwner: member.isOwner,
@@ -470,15 +829,15 @@ export function ChatRoomView({
             }
           }
         },
-        onMemberRemoved: (sessionId) => {
+        onMemberRemoved: (removedSessionId) => {
           if (!active) return;
-          if (sessionId === session.sessionId) {
+          if (removedSessionId === mySessionId) {
             if (!leavingSelfRef.current) {
-              onExit('An admin removed you from this group. Encryption key cleared.');
+              onExitRef.current(roomId, 'An admin removed you from this group. Encryption key cleared.');
             }
             return;
           }
-          setMembers((prev) => prev.filter((m) => m.sessionId !== sessionId));
+          setMembers((prev) => prev.filter((m) => m.sessionId !== removedSessionId));
         },
         onRoomSettingsUpdated: (updatedRoom) => {
           if (!active) return;
@@ -486,13 +845,14 @@ export function ChatRoomView({
         },
         onRoomDestroyed: () => {
           if (!active) return;
-          onExit('This group was permanently deleted by the founder.');
+          onExitRef.current(roomId, 'This group was permanently deleted by the founder.');
         },
       }
     );
 
     return () => {
       active = false;
+      syncInFlightRef.current = false;
       if (syncTimer !== null) window.clearInterval(syncTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
       unsubscribe();
@@ -506,17 +866,25 @@ export function ChatRoomView({
     session.key,
     decryptMessageRecord,
     applyRoomStateUpdate,
-    onExit,
-    onSessionUpdated,
-    onRoomMetaUpdate,
     revokePreviewUrl,
     showNotice,
   ]);
 
   useEffect(() => {
-    if (!isActiveTab) return;
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, isActiveTab]);
+    if (!isActiveTab || loading) return;
+    if (!hasInitialScrolledRef.current) {
+      hasInitialScrolledRef.current = true;
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+      return;
+    }
+    const stream = streamRef.current;
+    if (!stream) return;
+    const distanceFromBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+    const lastMsg = messages[messages.length - 1];
+    if (distanceFromBottom < 180 || lastMsg?.senderSessionId === session.sessionId) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, isActiveTab, loading, session.sessionId]);
 
   const handleCopyRoomId = async () => {
     const ok = await copyTextToClipboard(session.roomId);
@@ -550,7 +918,7 @@ export function ChatRoomView({
         // keep current title
       }
       const nextSession: ActiveSession = {
-        ...session,
+        ...sessionRef.current,
         key: derived.key,
         salt: updatedRoom.salt,
         fingerprint: derived.fingerprint,
@@ -560,8 +928,9 @@ export function ChatRoomView({
       setNeedsReauth(false);
       setReauthPassword('');
       setRoomTitle(nextTitle);
-      onSessionUpdated?.(nextSession);
-      onRoomMetaUpdate?.({ title: nextTitle });
+      roomTitleRef.current = nextTitle;
+      onSessionUpdatedRef.current?.(nextSession);
+      onRoomMetaUpdateRef.current?.(session.roomId, { title: nextTitle });
       showNotice('info', 'Encryption key updated. You can continue chatting.');
     } catch (err) {
       setReauthError(err instanceof Error ? err.message : 'Incorrect password.');
@@ -619,21 +988,26 @@ export function ChatRoomView({
       }
 
       setDraft('');
+      knownMessageIdsRef.current.add(record.id);
+      const localView: ChatMessageView = {
+        id: record.id,
+        senderSessionId: record.senderSessionId,
+        senderNick: session.nick,
+        messageType: 'text',
+        text,
+        fileId: null,
+        createdAt: record.createdAt,
+        expiresAt: record.expiresAt,
+      };
+      let keyCache = decryptCacheRef.current.get(session.key);
+      if (!keyCache) {
+        keyCache = new Map();
+        decryptCacheRef.current.set(session.key, keyCache);
+      }
+      keyCache.set(record.id, localView);
       setMessages((prev) => {
         if (prev.some((m) => m.id === record.id)) return prev;
-        return [
-          ...prev,
-          {
-            id: record.id,
-            senderSessionId: record.senderSessionId,
-            senderNick: session.nick,
-            messageType: 'text',
-            text,
-            fileId: null,
-            createdAt: record.createdAt,
-            expiresAt: record.expiresAt,
-          },
-        ];
+        return [...prev, localView];
       });
     } catch (err) {
       if (err instanceof SendMessageError && err.retryAfterSeconds && err.retryAfterSeconds > 0) {
@@ -709,43 +1083,57 @@ export function ChatRoomView({
         fileId: uploaded.fileId,
       });
 
+      const sentAtMs = Date.now();
+      lastLocalSendMsRef.current = sentAtMs;
+      if (!isAdmin && settings.slowModeSeconds > 0) {
+        setCooldownUntilMs(sentAtMs + settings.slowModeSeconds * 1000);
+      }
+
+      knownMessageIdsRef.current.add(record.id);
+      const localView: ChatMessageView = {
+        id: record.id,
+        senderSessionId: record.senderSessionId,
+        senderNick: session.nick,
+        messageType: 'file',
+        text: cleanName,
+        fileId: uploaded.fileId,
+        fileMeta: metaObj,
+        createdAt: record.createdAt,
+        expiresAt: record.expiresAt,
+      };
+      let keyCache = decryptCacheRef.current.get(session.key);
+      if (!keyCache) {
+        keyCache = new Map();
+        decryptCacheRef.current.set(session.key, keyCache);
+      }
+      keyCache.set(record.id, localView);
       setMessages((prev) => {
         if (prev.some((m) => m.id === record.id)) return prev;
-        return [
-          ...prev,
-          {
-            id: record.id,
-            senderSessionId: record.senderSessionId,
-            senderNick: session.nick,
-            messageType: 'file',
-            text: cleanName,
-            fileId: uploaded.fileId,
-            fileMeta: metaObj,
-            createdAt: record.createdAt,
-            expiresAt: record.expiresAt,
-          },
-        ];
+        return [...prev, localView];
       });
       showNotice('info', 'Encrypted file sent (auto-deletes after 24 hours).');
     } catch (err) {
+      if (err instanceof SendMessageError && err.retryAfterSeconds && err.retryAfterSeconds > 0) {
+        setCooldownUntilMs(Date.now() + err.retryAfterSeconds * 1000);
+      }
       showNotice('error', err instanceof Error ? err.message : 'Failed to upload file.');
     } finally {
       setUploadingFile(false);
     }
   };
 
-  const handleDownloadFile = async (msg: ChatMessageView) => {
+  const handleDownloadFile = useCallback(async (msg: ChatMessageView) => {
     if (!msg.fileId) return;
     setDownloadingFileId(msg.id);
     try {
       const encFile = await downloadEncryptedFile(
-        session.server,
-        session.roomId,
+        sessionRef.current.server,
+        sessionRef.current.roomId,
         msg.fileId,
-        session.memberToken
+        sessionRef.current.memberToken
       );
-      const plainBytes = await decryptBytes(session.key, encFile.encryptedData, encFile.iv);
-      const metaJson = await decryptText(session.key, encFile.metaCiphertext, encFile.metaIv);
+      const plainBytes = await decryptBytes(sessionRef.current.key, encFile.encryptedData, encFile.iv);
+      const metaJson = await decryptText(sessionRef.current.key, encFile.metaCiphertext, encFile.metaIv);
       const meta = JSON.parse(metaJson) as { name: string; mimeType: string };
       const safeName = sanitizeFileName(meta.name || msg.fileMeta?.name || 'file');
       const mimeType = meta.mimeType || msg.fileMeta?.mimeType || 'application/octet-stream';
@@ -775,7 +1163,7 @@ export function ChatRoomView({
     } finally {
       setDownloadingFileId(null);
     }
-  };
+  }, [showNotice]);
 
   const handleDecision = async (req: JoinRequestRecord, decision: 'approved' | 'rejected') => {
     if (!isAdmin) return;
@@ -855,20 +1243,22 @@ export function ChatRoomView({
     }
   };
 
-  const handleDeleteMessage = async (msgId: string) => {
-    try {
-      await deleteEncryptedMessage(
-        session.server,
-        session.roomId,
-        msgId,
-        isAdmin ? authAdminToken : session.memberToken
-      );
-      revokePreviewUrl(msgId);
-      setMessages((prev) => prev.filter((m) => m.id !== msgId));
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Failed to delete message.');
-    }
-  };
+  const handleDeleteMessage = useCallback(
+    async (msgId: string) => {
+      const current = sessionRef.current;
+      const canUseAdmin = current.role === 'admin' || Boolean(current.adminToken);
+      const token = canUseAdmin ? (current.adminToken ?? current.memberToken) : current.memberToken;
+      try {
+        await deleteEncryptedMessage(current.server, current.roomId, msgId, token);
+        knownMessageIdsRef.current.delete(msgId);
+        revokePreviewUrl(msgId);
+        setMessages((prev) => prev.filter((m) => m.id !== msgId));
+      } catch (err) {
+        showNotice('error', err instanceof Error ? err.message : 'Failed to delete message.');
+      }
+    },
+    [revokePreviewUrl, showNotice]
+  );
 
   const handleManualPurge = async () => {
     try {
@@ -918,15 +1308,16 @@ export function ChatRoomView({
     if (updated.settings) setSettings(updated.settings);
     if (patch.roomTitle) {
       setRoomTitle(patch.roomTitle);
-      onRoomMetaUpdate?.({ title: patch.roomTitle });
-      onSessionUpdated?.({ ...session, roomTitle: patch.roomTitle });
+      roomTitleRef.current = patch.roomTitle;
+      onRoomMetaUpdateRef.current?.(session.roomId, { title: patch.roomTitle });
+      onSessionUpdatedRef.current?.({ ...sessionRef.current, roomTitle: patch.roomTitle });
     }
   };
 
   const handleRotatePassword = async (newPassword: string, clearMessages: boolean) => {
     const newSalt = randomSaltBase64(16);
     const derived = await deriveRoomCrypto(newPassword, newSalt, {
-      extractable: session.rememberSession !== false,
+      extractable: sessionRef.current.rememberSession !== false,
     });
     const encTitle = await encryptText(derived.key, roomTitle);
 
@@ -942,13 +1333,15 @@ export function ChatRoomView({
     setRoomSalt(newSalt);
     if (updated.settings) setSettings(updated.settings);
     if (clearMessages) {
+      clearEpochRef.current += 1;
+      knownMessageIdsRef.current.clear();
       for (const url of Object.values(previewUrlsRef.current)) URL.revokeObjectURL(url);
       setPreviewUrls({});
       setMessages([]);
     }
     setNeedsReauth(false);
-    onSessionUpdated?.({
-      ...session,
+    onSessionUpdatedRef.current?.({
+      ...sessionRef.current,
       key: derived.key,
       salt: newSalt,
       fingerprint: derived.fingerprint,
@@ -958,6 +1351,8 @@ export function ChatRoomView({
 
   const handleClearMessages = async () => {
     await clearRoomMessages(session.server, session.roomId, authAdminToken);
+    clearEpochRef.current += 1;
+    knownMessageIdsRef.current.clear();
     for (const url of Object.values(previewUrlsRef.current)) URL.revokeObjectURL(url);
     setPreviewUrls({});
     setMessages([]);
@@ -968,10 +1363,10 @@ export function ChatRoomView({
   };
 
   const handleDestroyRoom = async () => {
-    if (!session.adminToken) return;
+    if (!isOwner) return;
     leavingSelfRef.current = true;
-    await destroyRoom(session.server, session.roomId, session.adminToken);
-    onExit('Group and all encrypted data have been permanently deleted.');
+    await destroyRoom(session.server, session.roomId, authAdminToken);
+    onExitRef.current(session.roomId, 'Group and all encrypted data have been permanently deleted.');
   };
 
   const handleLeaveSelf = async () => {
@@ -983,7 +1378,7 @@ export function ChatRoomView({
     } catch {
       // Always finish exiting locally even if the room already expired or network failed
     } finally {
-      onExit();
+      onExitRef.current(session.roomId);
     }
   };
 
@@ -1310,6 +1705,7 @@ export function ChatRoomView({
 
         {/* Full-width asymmetric chat stream */}
         <main
+          ref={streamRef}
           className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-5 w-full"
           aria-label="Encrypted message stream"
         >
@@ -1347,174 +1743,26 @@ export function ChatRoomView({
                   prev.senderSessionId === msg.senderSessionId &&
                   Math.abs(Date.parse(msg.createdAt) - Date.parse(prev.createdAt)) < GROUP_WINDOW_MS;
                 const expiring = isExpiringSoon(msg.expiresAt, nowMs);
+                const remainingTtl = formatRemainingTtl(msg.expiresAt, nowMs);
                 const canDelete = isOwn || isAdmin;
                 const previewUrl = previewUrls[msg.id];
-                const isSenderAdmin = members.some(
-                  (m) => m.sessionId === msg.senderSessionId && m.role === 'admin'
-                );
+                const isSenderAdmin = adminSessionIds.has(msg.senderSessionId);
 
                 return (
-                  <article
+                  <ChatMessageItem
                     key={msg.id}
-                    data-testid="chat-message"
-                    className={`group flex items-end gap-2.5 ${
-                      isOwn ? 'justify-end' : 'justify-start'
-                    } ${sameSenderAsPrev ? 'mt-0.5' : 'mt-4 first:mt-0'}`}
-                  >
-                    {/* Others' avatar column */}
-                    {!isOwn && (
-                      <div className="w-7 shrink-0 flex items-end justify-center">
-                        {!sameSenderAsPrev && (
-                          <span
-                            aria-hidden="true"
-                            className="w-7 h-7 rounded-full bg-[#1a1a21] border border-[#2a2a33] text-[10px] font-semibold text-[#c9c9d1] flex items-center justify-center"
-                          >
-                            {getNickInitials(msg.senderNick)}
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Delete button on left for own messages */}
-                    {isOwn && canDelete && (
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteMessage(msg.id)}
-                        aria-label="Delete message now"
-                        className="mb-1.5 p-1 rounded text-[#6c6c76] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#d85c5c] transition-opacity shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-
-                    <div
-                      className={`flex flex-col min-w-0 max-w-[min(78%,680px)] ${
-                        isOwn ? 'items-end' : 'items-start'
-                      }`}
-                    >
-                      {!sameSenderAsPrev && !isOwn && (
-                        <div className="flex items-center gap-1.5 px-1 pb-1 text-xs">
-                          <span className="font-semibold text-[#d6d6de] truncate">
-                            {msg.senderNick}
-                          </span>
-                          {isSenderAdmin && (
-                            <span className="text-[11px] text-[#9a9aa4]">· admin</span>
-                          )}
-                        </div>
-                      )}
-
-                      <div
-                        className={`px-3.5 py-2.5 space-y-2 ${
-                          isOwn
-                            ? 'bg-[#dcdce2] text-[#0c0c0e] rounded-2xl rounded-br-sm'
-                            : 'bg-[#15151a] border border-[#24242c] text-[#ededef] rounded-2xl rounded-bl-sm'
-                        }`}
-                      >
-                        {msg.messageType === 'text' ? (
-                          <p
-                            className={`text-sm leading-relaxed whitespace-pre-wrap break-words ${
-                              msg.decryptFailed
-                                ? isOwn
-                                  ? 'text-[#7c4e12] italic'
-                                  : 'text-[#d2943a] italic'
-                                : ''
-                            }`}
-                          >
-                            {msg.text}
-                          </p>
-                        ) : (
-                          <div className="space-y-2.5">
-                            <div
-                              className={`flex items-center justify-between gap-4 rounded-xl px-3 py-2 border ${
-                                isOwn
-                                  ? 'bg-[#cdced7] border-[#b4b6c3]'
-                                  : 'bg-[#0c0c0e] border-[#26262f]'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <FileText
-                                  className={`w-4 h-4 shrink-0 ${
-                                    isOwn ? 'text-[#3c3c46]' : 'text-[#9a9aa4]'
-                                  }`}
-                                  aria-hidden="true"
-                                />
-                                <div className="min-w-0">
-                                  <p
-                                    className={`text-xs font-semibold truncate ${
-                                      isOwn ? 'text-[#0c0c0e]' : 'text-[#ededef]'
-                                    }`}
-                                  >
-                                    {msg.fileMeta?.name ?? msg.text}
-                                  </p>
-                                  <p
-                                    className={`text-[11px] font-mono tabular-nums ${
-                                      isOwn ? 'text-[#484852]' : 'text-[#6c6c76]'
-                                    }`}
-                                  >
-                                    Encrypted file
-                                    {msg.fileMeta ? ` · ${formatBytes(msg.fileMeta.size)}` : ''}
-                                  </p>
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                disabled={downloadingFileId === msg.id}
-                                onClick={() => handleDownloadFile(msg)}
-                                className={`h-7 px-2.5 inline-flex items-center gap-1 rounded-md text-xs font-medium transition-colors shrink-0 whitespace-nowrap ${
-                                  isOwn
-                                    ? 'bg-[#0c0c0e] text-[#ededef] hover:bg-[#1f1f26]'
-                                    : 'border border-[#2e2e38] bg-[#17171b] text-[#ededef] hover:border-[#4a4a56]'
-                                }`}
-                              >
-                                <Download className="w-3 h-3" aria-hidden="true" />
-                                {downloadingFileId === msg.id ? 'Decrypting...' : 'Download'}
-                              </button>
-                            </div>
-                            {previewUrl && (
-                              <img
-                                src={previewUrl}
-                                alt={msg.fileMeta?.name ?? 'Decrypted image'}
-                                className="max-h-72 rounded-xl border border-[#232329] object-contain"
-                              />
-                            )}
-                          </div>
-                        )}
-
-                        <div
-                          className={`flex items-center justify-end gap-1.5 text-[10px] font-mono tabular-nums leading-none ${
-                            isOwn ? 'text-[#50505c]' : 'text-[#6c6c76]'
-                          }`}
-                        >
-                          <time>{formatClockTime(msg.createdAt)}</time>
-                          <span aria-hidden="true">·</span>
-                          <span
-                            className={
-                              expiring
-                                ? isOwn
-                                  ? 'text-[#92580e] font-semibold'
-                                  : 'text-[#d2943a]'
-                                : ''
-                            }
-                            title="Time remaining until 24-hour auto-deletion"
-                          >
-                            {formatRemainingTtl(msg.expiresAt, nowMs)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Delete button on right for others' messages (admin only) */}
-                    {!isOwn && canDelete && (
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteMessage(msg.id)}
-                        aria-label="Delete message now"
-                        className="mb-1.5 p-1 rounded text-[#6c6c76] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#d85c5c] transition-opacity shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </article>
+                    msg={msg}
+                    isOwn={isOwn}
+                    sameSenderAsPrev={sameSenderAsPrev}
+                    canDelete={canDelete}
+                    isSenderAdmin={isSenderAdmin}
+                    expiring={expiring}
+                    remainingTtl={remainingTtl}
+                    previewUrl={previewUrl}
+                    isDownloading={downloadingFileId === msg.id}
+                    onDelete={handleDeleteMessage}
+                    onDownload={handleDownloadFile}
+                  />
                 );
               })}
             </div>

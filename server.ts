@@ -95,6 +95,13 @@ interface MemberFloodState {
   autoMutedUntil: number | null;
 }
 
+interface SseClient {
+  res: express.Response;
+  role: 'admin' | 'member' | 'waiting';
+  sessionId?: string;
+  requestId?: string;
+}
+
 // Ephemeral in-memory store (zero plaintext, 24h auto-purge)
 const rooms = new Map<string, RelayRoom>();
 const members = new Map<string, Map<string, RelayMember>>();
@@ -103,7 +110,7 @@ const joinAttempts = new Map<string, { failedCount: number; lockedUntil: number 
 const floodStates = new Map<string, MemberFloodState>();
 const messages = new Map<string, RelayMessage[]>();
 const files = new Map<string, RelayFile>();
-const sseClients = new Map<string, Set<express.Response>>();
+const sseClients = new Map<string, Set<SseClient>>();
 
 function defaultRoomSettings(): RelayRoomSettings {
   return {
@@ -237,12 +244,54 @@ function broadcastRoom(roomId: string, event: string, payload: unknown): void {
   const clients = sseClients.get(roomId);
   if (!clients || clients.size === 0) return;
   const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-  for (const res of clients) {
-    try {
-      res.write(data);
-    } catch {
-      clients.delete(res);
+  const reqId =
+    payload && typeof payload === 'object' && 'id' in payload && typeof (payload as { id?: unknown }).id === 'string'
+      ? (payload as { id: string }).id
+      : null;
+
+  for (const client of clients) {
+    if (client.role === 'waiting') {
+      const isOwnDecision = event === 'join_request:updated' && reqId !== null && client.requestId === reqId;
+      if (!isOwnDecision && event !== 'room:destroyed') {
+        continue;
+      }
     }
+    if (event === 'join_request:created' && client.role !== 'admin') {
+      continue;
+    }
+    try {
+      client.res.write(data);
+    } catch {
+      clients.delete(client);
+    }
+  }
+}
+
+function updateMemberSseRole(roomId: string, sessionId: string, role: 'admin' | 'member'): void {
+  const clients = sseClients.get(roomId);
+  if (!clients) return;
+  for (const client of clients) {
+    if (client.sessionId === sessionId) {
+      client.role = role;
+    }
+  }
+}
+
+function closeMemberSse(roomId: string, sessionId: string): void {
+  const clients = sseClients.get(roomId);
+  if (!clients) return;
+  for (const client of Array.from(clients)) {
+    if (client.sessionId === sessionId) {
+      clients.delete(client);
+      try {
+        client.res.end();
+      } catch {
+        // ignore already closed socket
+      }
+    }
+  }
+  if (clients.size === 0) {
+    sseClients.delete(roomId);
   }
 }
 
@@ -1017,6 +1066,7 @@ async function startServer() {
       }
     }
     target.role = role;
+    updateMemberSseRole(roomId, sessionId, role);
     const publicMember = mapPublicMember(room, target);
     broadcastRoom(roomId, 'member:updated', publicMember);
     res.json({ member: publicMember });
@@ -1075,6 +1125,7 @@ async function startServer() {
     if (roomMembers?.delete(sessionId)) {
       floodStates.delete(`${roomId}:${sessionId}`);
       broadcastRoom(roomId, 'member:removed', { sessionId });
+      closeMemberSse(roomId, sessionId);
     }
     res.json({ ok: true });
   });
@@ -1126,6 +1177,7 @@ async function startServer() {
     }
 
     broadcastRoom(roomId, 'member:removed', { sessionId: leavingSessionId });
+    closeMemberSse(roomId, leavingSessionId);
     res.json({ ok: true });
   });
 
@@ -1418,9 +1470,9 @@ async function startServer() {
     broadcastRoom(roomId, 'room:destroyed', { roomId });
     const clients = sseClients.get(roomId);
     if (clients) {
-      for (const clientRes of clients) {
+      for (const client of clients) {
         try {
-          clientRes.end();
+          client.res.end();
         } catch {
           // ignore already-closed stream
         }
@@ -1438,16 +1490,30 @@ async function startServer() {
       return;
     }
     const token = typeof req.query.token === 'string' ? req.query.token : getBearerToken(req);
-    const reqId = typeof req.query.requestId === 'string' ? req.query.requestId : null;
+    const reqId = typeof req.query.requestId === 'string' ? req.query.requestId : undefined;
 
-    let authorized = verifyAdmin(roomId, token) || verifyMember(roomId, token) !== null;
-    if (!authorized && reqId && token) {
+    const isAdminClient = verifyAdmin(roomId, token);
+    const memberClient = verifyMember(roomId, token);
+    let clientRole: 'admin' | 'member' | 'waiting' | null = null;
+    let clientSessionId: string | undefined;
+    let clientRequestId: string | undefined;
+
+    if (isAdminClient) {
+      clientRole = 'admin';
+      clientSessionId = memberClient?.sessionId ?? rooms.get(roomId)?.adminSessionId;
+    } else if (memberClient) {
+      clientRole = 'member';
+      clientSessionId = memberClient.sessionId;
+    } else if (reqId && token) {
       const pending = joinRequests.get(roomId)?.get(reqId);
       if (pending && timingSafeHexEqual(pending.tokenHash, sha256Hex(token))) {
-        authorized = true;
+        clientRole = 'waiting';
+        clientSessionId = pending.sessionId;
+        clientRequestId = reqId;
       }
     }
-    if (!authorized) {
+
+    if (!clientRole) {
       res.status(403).json({ error: 'Not authorized to access the event stream.' });
       return;
     }
@@ -1458,12 +1524,19 @@ async function startServer() {
     res.flushHeaders?.();
     res.write(': connected\n\n');
 
+    const sseClient: SseClient = {
+      res,
+      role: clientRole,
+      sessionId: clientSessionId,
+      requestId: clientRequestId,
+    };
+
     let set = sseClients.get(roomId);
     if (!set) {
       set = new Set();
       sseClients.set(roomId, set);
     }
-    set.add(res);
+    set.add(sseClient);
 
     const keepAlive = setInterval(() => {
       try {
@@ -1473,13 +1546,16 @@ async function startServer() {
       }
     }, 25_000);
 
-    req.on('close', () => {
+    const cleanup = () => {
       clearInterval(keepAlive);
-      set?.delete(res);
+      set?.delete(sseClient);
       if (set && set.size === 0) {
         sseClients.delete(roomId);
       }
-    });
+    };
+
+    req.on('close', cleanup);
+    res.on('error', cleanup);
   });
 
   const isProd = process.env.NODE_ENV === 'production';
@@ -1491,6 +1567,9 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found.' });
+    });
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
