@@ -94,13 +94,7 @@ npm run build
 bash linux/install-desktop.sh
 ```
 
-### Updating the Supabase Backend
 
-If you self-host the Supabase backend, copy the latest `supabase/schema.sql` into the Supabase **SQL Editor** and click **Run**. The script is idempotent and safely upgrades existing tables, RPC functions, and the 100 MB file bucket limit without deleting active groups.
-
-*(Note: Supabase Free tier enforces a 50 MB single-object Storage limit; upgrade to Pro+ if you need encrypted uploads between 51 MB and 100 MB.)*
-
----
 
 ## How to Use
 
