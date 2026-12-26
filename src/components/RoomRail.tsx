@@ -30,7 +30,7 @@ export function RoomRail({
   return (
     <nav
       aria-label="Open groups"
-      className="flex flex-row lg:flex-col items-center gap-2 px-3 py-2 lg:px-0 lg:py-3.5 bg-[var(--q-rail)] border-b lg:border-b-0 lg:border-r border-[var(--q-border)] shrink-0 overflow-x-auto lg:overflow-x-visible lg:overflow-y-auto lg:w-[68px]"
+      className="flex flex-row lg:flex-col items-center gap-2 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 lg:px-0 lg:py-3.5 bg-[var(--q-rail)] border-b lg:border-b-0 lg:border-r border-[var(--q-border)] shrink-0 overflow-x-auto no-scrollbar lg:overflow-x-visible lg:overflow-y-auto lg:w-[68px]"
     >
       {/* Brand mark on desktop */}
       <button

@@ -64,18 +64,18 @@ export function AppearanceModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Appearance settings"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[88dvh] flex flex-col rounded-xl border border-[var(--q-border-strong)] bg-[var(--q-surface)] text-[var(--q-ink)] overflow-hidden shadow-2xl"
+        className="w-full max-w-2xl max-h-[90dvh] flex flex-col rounded-xl border border-[var(--q-border-strong)] bg-[var(--q-surface)] text-[var(--q-ink)] overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-[var(--q-border)] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[var(--q-border)] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
             <Palette className="w-4 h-4 text-[var(--q-ink-secondary)]" aria-hidden="true" />
             <div>
@@ -106,7 +106,7 @@ export function AppearanceModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-5 space-y-6">
+        <div className="flex-1 overflow-y-auto px-4 sm:px-5 py-4 sm:py-5 space-y-5 sm:space-y-6">
           {/* Live chat preview */}
           <section
             aria-label="Live preview"
@@ -282,7 +282,7 @@ export function AppearanceModal({
                   {activeSize.px}
                 </span>
               </div>
-              <div className="grid grid-cols-4 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 {FONT_SIZE_OPTIONS.map((opt) => {
                   const selected = preferences.fontSize === opt.id;
                   return (
@@ -404,11 +404,11 @@ export function AppearanceModal({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-[var(--q-border)] flex items-center justify-end shrink-0">
+        <div className="px-4 sm:px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[var(--q-border)] flex items-center justify-end shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="h-8 px-4 rounded-md bg-[var(--q-accent)] hover:bg-[var(--q-accent-hover)] text-[var(--q-accent-text)] text-xs font-semibold transition-colors"
+            className="h-9 sm:h-8 px-4 rounded-md bg-[var(--q-accent)] hover:bg-[var(--q-accent-hover)] text-[var(--q-accent-text)] text-xs font-semibold transition-colors"
           >
             Done
           </button>

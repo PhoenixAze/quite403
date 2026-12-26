@@ -310,9 +310,9 @@ export default function App() {
         {exitBanner && showingEntry && (
           <div
             role="status"
-            className="fixed bottom-5 right-5 z-50 max-w-sm rounded-md border border-[#2a2a32] bg-[#17171b] px-4 py-3 text-xs text-[#ededef] flex items-center justify-between gap-4"
+            className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] inset-x-4 sm:inset-x-auto sm:bottom-5 sm:right-5 z-50 sm:max-w-sm rounded-lg border border-[#2a2a32] bg-[#17171b] px-4 py-3 text-xs text-[#ededef] flex items-center justify-between gap-4 shadow-xl"
           >
-            <span>{exitBanner}</span>
+            <span className="min-w-0 break-words">{exitBanner}</span>
             <button
               type="button"
               onClick={() => setExitBanner(null)}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Eye, EyeOff, Palette, RefreshCw } from 'lucide-react';
 import type { PublicRoomRecord, RoomLookupRecord, ServerConfig } from '../types';
 import {
@@ -81,6 +81,7 @@ export function EntryView({
   const [hasReadReadme, setHasReadReadme] = useState(initialReadmeAcknowledged);
   const [readmeOpen, setReadmeOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
   // Join flow state (Group ID -> Nick + Password/Public + Optional Note -> Admin Approval)
   const [joinRoomId, setJoinRoomId] = useState('');
@@ -383,17 +384,48 @@ export function EntryView({
 
   const isJoinTab = mode !== 'create';
   const inputClass =
-    'w-full h-10 px-3 rounded-lg bg-[var(--q-canvas)] border border-[var(--q-border)] text-sm text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:border-[var(--q-border-strong)] focus:outline-none disabled:cursor-not-allowed transition-colors';
+    'q-entry-input w-full h-10 px-3 rounded-lg border border-[var(--q-border)] text-sm text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:border-[var(--q-border-strong)] focus:outline-none disabled:cursor-not-allowed transition-colors';
 
   const strengthLevelIndex =
     passwordStrength.level === 'strong' ? 3 : passwordStrength.level === 'medium' ? 2 : 1;
 
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const el = rootRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+    const y = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100;
+    el.style.setProperty('--q-mx', `${x.toFixed(1)}%`);
+    el.style.setProperty('--q-my', `${y.toFixed(1)}%`);
+  };
+
   return (
-    <div className="min-h-full bg-[var(--q-canvas)] text-[var(--q-ink)] flex flex-col px-4 sm:px-6 py-5">
+    <div
+      ref={rootRef}
+      onPointerMove={handlePointerMove}
+      className={`relative min-h-full overflow-hidden bg-[var(--q-canvas)] text-[var(--q-ink)] flex flex-col px-4 sm:px-6 ${
+        hasOpenRooms
+          ? 'py-4 sm:py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]'
+          : 'pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))]'
+      }`}
+    >
+      {/* Layered blurred ambient background motion */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none select-none absolute inset-0 overflow-hidden z-0"
+      >
+        <div className="q-ambient-sweep absolute top-1/2 left-1/2 w-[920px] h-[920px] rounded-full blur-[90px]" />
+        <div className="q-ambient-orb-a absolute -top-24 left-1/2 -ml-[380px] w-[560px] h-[560px] rounded-full blur-[78px]" />
+        <div className="q-ambient-orb-b absolute -bottom-28 right-1/2 -mr-[400px] w-[620px] h-[620px] rounded-full blur-[86px]" />
+        <div className="q-ambient-orb-c absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[480px] h-[480px] rounded-full blur-[92px]" />
+        <div className="q-ambient-pointer absolute inset-0" />
+        <div className="q-ambient-grain absolute inset-0" />
+      </div>
+
       {/* Minimal top utility row */}
-      <header className="w-full flex items-center justify-between gap-4 shrink-0">
+      <header className="relative z-10 w-full flex items-center justify-between gap-4 shrink-0">
         <div className="min-w-0">
-          {hasOpenRooms && onCancel ? (
+          {hasOpenRooms && onCancel && (
             <button
               type="button"
               onClick={onCancel}
@@ -402,8 +434,6 @@ export function EntryView({
               <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
               Back to groups
             </button>
-          ) : (
-            <span className="sr-only">Quite</span>
           )}
         </div>
 
@@ -413,7 +443,7 @@ export function EntryView({
             onClick={onOpenAppearance}
             aria-label="Open appearance settings"
             title="Theme & font"
-            className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)] text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] transition-colors shrink-0"
+            className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)]/80 backdrop-blur-md text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] transition-colors shrink-0"
           >
             <Palette className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
@@ -421,24 +451,11 @@ export function EntryView({
       </header>
 
       {/* Compact centered entry window */}
-      <main className="flex-1 flex flex-col items-center justify-center py-6">
+      <main className="relative z-10 flex-1 flex flex-col items-center justify-center py-6">
         <div className="w-full max-w-[376px]">
-          {/* Simple brand lockup */}
-          <div className="flex items-center gap-2.5 mb-4 px-0.5">
-            <span
-              aria-hidden="true"
-              className="w-7 h-7 rounded-md bg-[var(--q-elevated)] border border-[var(--q-border-strong)] inline-flex items-center justify-center text-xs font-semibold tracking-tight text-[var(--q-ink)] select-none"
-            >
-              Q
-            </span>
-            <h1 className="text-lg font-semibold tracking-[-0.02em] text-[var(--q-ink)] leading-none">
-              Quite
-            </h1>
-          </div>
-
           <section
             aria-label="Group entry"
-            className="rounded-xl border border-[var(--q-border)] bg-[var(--q-surface)] p-5 space-y-4"
+            className="q-entry-glass rounded-xl border p-5 space-y-4"
           >
             {/* Compact disclaimer gate row */}
             {!hasReadReadme && (
@@ -530,7 +547,7 @@ export function EntryView({
                       value={joinRoomId}
                       onChange={(e) => setJoinRoomId(formatTypedRoomId(e.target.value))}
                       placeholder="482 910 3745"
-                      className="w-full h-11 px-3.5 rounded-lg bg-[var(--q-canvas)] border border-[var(--q-border)] text-base text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)]/60 focus:border-[var(--q-border-strong)] focus:outline-none disabled:cursor-not-allowed transition-colors font-mono tabular-nums tracking-[0.14em]"
+                      className="q-entry-input w-full h-11 px-3.5 rounded-lg border border-[var(--q-border)] text-base text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)]/60 focus:border-[var(--q-border-strong)] focus:outline-none disabled:cursor-not-allowed transition-colors font-mono tabular-nums tracking-[0.14em]"
                     />
                   </div>
 
@@ -657,7 +674,7 @@ export function EntryView({
                         value={joinNote}
                         onChange={(e) => setJoinNote(e.target.value)}
                         placeholder="Short note for the admin"
-                        className="w-full px-3 py-2 rounded-lg bg-[var(--q-canvas)] border border-[var(--q-border)] text-sm leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:border-[var(--q-border-strong)] focus:outline-none disabled:cursor-not-allowed transition-colors resize-none"
+                        className="q-entry-input w-full px-3 py-2 rounded-lg border border-[var(--q-border)] text-sm leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:border-[var(--q-border-strong)] focus:outline-none disabled:cursor-not-allowed transition-colors resize-none"
                       />
                     </div>
 

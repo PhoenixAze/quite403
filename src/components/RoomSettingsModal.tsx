@@ -222,7 +222,7 @@ export function RoomSettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-2.5 sm:p-4"
       role="presentation"
       onClick={onClose}
     >
@@ -231,10 +231,10 @@ export function RoomSettingsModal({
         aria-modal="true"
         aria-labelledby="room-settings-title"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[560px] max-h-[88vh] flex flex-col rounded-xl border border-[#2a2a32] bg-[#111114] text-[#ededef]"
+        className="w-full max-w-[560px] max-h-[90dvh] flex flex-col rounded-xl border border-[#2a2a32] bg-[#111114] text-[#ededef] overflow-hidden"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-[#232329] shrink-0">
+        <div className="flex items-center justify-between gap-4 px-4 sm:px-6 py-3.5 sm:py-4 border-b border-[#232329] shrink-0">
           <div className="min-w-0">
             <h2 id="room-settings-title" className="text-base font-semibold text-[#ededef]">
               Group settings
@@ -254,7 +254,7 @@ export function RoomSettingsModal({
         </div>
 
         {/* Tabs */}
-        <div className="flex items-center gap-6 px-6 border-b border-[#232329] shrink-0">
+        <div className="flex items-center gap-4 sm:gap-6 px-4 sm:px-6 border-b border-[#232329] shrink-0 overflow-x-auto no-scrollbar">
           <button
             type="button"
             onClick={() => {
@@ -306,7 +306,7 @@ export function RoomSettingsModal({
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 pt-4 sm:pt-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5">
           {error && (
             <div role="alert" className="rounded-md border border-[#d85c5c]/40 bg-[#d85c5c]/10 px-3.5 py-2.5 text-xs text-[#f0b4b4]">
               {error}
@@ -606,7 +606,7 @@ export function RoomSettingsModal({
 
               {/* Maintenance actions */}
               <div className="pt-4 border-t border-[#1e1e24] space-y-3">
-                <div className="flex items-center justify-between gap-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
                   <div>
                     <p className="text-sm text-[#ededef]">Reset failed login lockouts</p>
                     <p className="text-xs text-[#6c6c76]">Unlock friends who hit 5 wrong password attempts.</p>
@@ -615,14 +615,14 @@ export function RoomSettingsModal({
                     type="button"
                     disabled={busy}
                     onClick={handleResetLock}
-                    className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md border border-[#2a2a32] bg-[#17171b] hover:border-[#40404c] text-xs text-[#ededef] whitespace-nowrap shrink-0"
+                    className="h-9 sm:h-8 px-3 self-start sm:self-auto inline-flex items-center gap-1.5 rounded-md border border-[#2a2a32] bg-[#17171b] hover:border-[#40404c] text-xs text-[#ededef] whitespace-nowrap shrink-0"
                   >
                     <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                     Reset
                   </button>
                 </div>
 
-                <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#1a1a20]">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4 pt-2 border-t border-[#1a1a20]">
                   <div>
                     <p className="text-sm text-[#ededef]">Clear all messages &amp; files</p>
                     <p className="text-xs text-[#6c6c76]">Wipes chat history while keeping members inside.</p>
@@ -658,7 +658,7 @@ export function RoomSettingsModal({
                 </div>
 
                 {isOwner && (
-                  <div className="flex items-center justify-between gap-4 pt-3 border-t border-[#1a1a20]">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4 pt-3 border-t border-[#1a1a20]">
                     <div>
                       <p className="text-sm text-[#f0b4b4]">Delete group permanently</p>
                       <p className="text-xs text-[#6c6c76]">Removes the room, all members, messages, and files.</p>

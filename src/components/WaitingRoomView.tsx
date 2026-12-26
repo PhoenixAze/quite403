@@ -195,14 +195,14 @@ export function WaitingRoomView({ pending, onApproved, onCancel }: WaitingRoomVi
         : 'This join request has expired after 24 hours, was canceled, or the group no longer exists. Return to the home screen to try again.';
 
   return (
-    <div className="flex-1 h-full overflow-y-auto bg-[var(--q-canvas)] text-[var(--q-ink)] flex flex-col px-6 sm:px-10 py-8">
+    <div className="flex-1 h-full overflow-y-auto bg-[var(--q-canvas)] text-[var(--q-ink)] flex flex-col px-5 sm:px-10 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))]">
       <header className="w-full max-w-[960px] mx-auto">
         <span className="text-lg font-semibold tracking-tight text-[var(--q-ink)] select-none">
           Quite
         </span>
       </header>
 
-      <main className="flex-1 flex items-center justify-center py-12">
+      <main className="flex-1 flex items-center justify-center py-8 sm:py-12">
         <div className="w-full max-w-[420px] space-y-8">
           <div className="space-y-3">
             <div className="flex items-center gap-2.5">
