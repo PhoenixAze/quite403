@@ -82,6 +82,9 @@ export function EntryView({
   const [readmeOpen, setReadmeOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const pointerRef = useRef<HTMLDivElement | null>(null);
+  const pointerRafRef = useRef<number | null>(null);
+  const pointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // Join flow state (Group ID -> Nick + Password/Public + Optional Note -> Admin Approval)
   const [joinRoomId, setJoinRoomId] = useState('');
@@ -125,6 +128,14 @@ export function EntryView({
     const timer = window.setInterval(update, 1000);
     return () => window.clearInterval(timer);
   }, [lockedUntilMs]);
+
+  useEffect(() => {
+    return () => {
+      if (pointerRafRef.current !== null) {
+        window.cancelAnimationFrame(pointerRafRef.current);
+      }
+    };
+  }, []);
 
   const formatLockout = (ms: number): string => {
     const totalSeconds = Math.ceil(ms / 1000);
@@ -390,36 +401,57 @@ export function EntryView({
     passwordStrength.level === 'strong' ? 3 : passwordStrength.level === 'medium' ? 2 : 1;
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const el = rootRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
-    const y = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100;
-    el.style.setProperty('--q-mx', `${x.toFixed(1)}%`);
-    el.style.setProperty('--q-my', `${y.toFixed(1)}%`);
+    if (e.pointerType !== 'mouse') return;
+    const rootEl = rootRef.current;
+    const spotEl = pointerRef.current;
+    if (!rootEl || !spotEl) return;
+    const rect = rootEl.getBoundingClientRect();
+    pointerPosRef.current = {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    };
+    if (pointerRafRef.current !== null) return;
+    pointerRafRef.current = window.requestAnimationFrame(() => {
+      pointerRafRef.current = null;
+      const el = pointerRef.current;
+      if (!el) return;
+      const { x, y } = pointerPosRef.current;
+      el.style.opacity = '1';
+      el.style.transform = `translate3d(${(x - 280).toFixed(1)}px, ${(y - 280).toFixed(1)}px, 0)`;
+    });
+  };
+
+  const handlePointerLeave = () => {
+    const spotEl = pointerRef.current;
+    if (spotEl) {
+      spotEl.style.opacity = '0';
+    }
   };
 
   return (
     <div
       ref={rootRef}
       onPointerMove={handlePointerMove}
+      onPointerLeave={handlePointerLeave}
       className={`relative min-h-full overflow-hidden bg-[var(--q-canvas)] text-[var(--q-ink)] flex flex-col px-4 sm:px-6 ${
         hasOpenRooms
           ? 'py-4 sm:py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]'
           : 'pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))]'
       }`}
     >
-      {/* Layered blurred ambient background motion */}
+      {/* Lightweight compositor-only ambient background motion */}
       <div
         aria-hidden="true"
-        className="pointer-events-none select-none absolute inset-0 overflow-hidden z-0"
+        className="q-ambient-layer pointer-events-none select-none absolute inset-0 overflow-hidden z-0"
       >
-        <div className="q-ambient-sweep absolute top-1/2 left-1/2 w-[920px] h-[920px] rounded-full blur-[90px]" />
-        <div className="q-ambient-orb-a absolute -top-24 left-1/2 -ml-[380px] w-[560px] h-[560px] rounded-full blur-[78px]" />
-        <div className="q-ambient-orb-b absolute -bottom-28 right-1/2 -mr-[400px] w-[620px] h-[620px] rounded-full blur-[86px]" />
-        <div className="q-ambient-orb-c absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[480px] h-[480px] rounded-full blur-[92px]" />
-        <div className="q-ambient-pointer absolute inset-0" />
-        <div className="q-ambient-grain absolute inset-0" />
+        <div className="q-ambient-sweep absolute top-1/2 left-1/2 w-[1080px] h-[1080px]" />
+        <div className="q-ambient-orb-a absolute -top-52 left-1/2 -ml-[460px] w-[760px] h-[760px]" />
+        <div className="q-ambient-orb-b absolute -bottom-60 right-1/2 -mr-[480px] w-[820px] h-[820px]" />
+        <div className="q-ambient-orb-c absolute top-1/2 left-1/2 -ml-[360px] -mt-[360px] w-[720px] h-[720px]" />
+        <div
+          ref={pointerRef}
+          className="q-ambient-pointer absolute top-0 left-0 w-[560px] h-[560px] opacity-0"
+        />
       </div>
 
       {/* Minimal top utility row */}
@@ -443,7 +475,7 @@ export function EntryView({
             onClick={onOpenAppearance}
             aria-label="Open appearance settings"
             title="Theme & font"
-            className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)]/80 backdrop-blur-md text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] transition-colors shrink-0"
+            className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)]/85 text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] transition-colors shrink-0"
           >
             <Palette className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
