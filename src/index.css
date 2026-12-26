@@ -60,8 +60,58 @@
   }
 }
 
+:root {
+  --q-canvas: #0c0c0e;
+  --q-rail: #09090b;
+  --q-surface: #111114;
+  --q-elevated: #17171b;
+  --q-border: #232329;
+  --q-border-strong: #32323a;
+  --q-ink: #ededef;
+  --q-ink-secondary: #9a9aa4;
+  --q-ink-muted: #6c6c76;
+  --q-self-bg: #dcdce2;
+  --q-self-text: #0c0c0e;
+  --q-self-muted: #50505c;
+  --q-self-border: transparent;
+  --q-other-bg: #15151a;
+  --q-other-text: #ededef;
+  --q-other-border: #24242c;
+  --q-accent: #ededef;
+  --q-accent-hover: #ffffff;
+  --q-accent-text: #0c0c0e;
+  --q-chat-font: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --q-chat-size: 14px;
+  --q-chat-line-height: 1.55;
+  --q-bubble-radius: 16px;
+  --q-bubble-tail: 4px;
+}
+
+.font-emoji {
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+@keyframes q-reply-flash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(237, 237, 239, 0.35);
+    filter: brightness(1.18);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(237, 237, 239, 0.12);
+    filter: brightness(1.12);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(237, 237, 239, 0);
+    filter: brightness(1);
+  }
+}
+
+.q-reply-flash {
+  animation: q-reply-flash 1.4s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -74,3 +124,4 @@
     scroll-behavior: auto !important;
   }
 }
+

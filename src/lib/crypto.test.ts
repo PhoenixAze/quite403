@@ -6,9 +6,12 @@ import {
   deriveRoomCrypto,
   encryptBytes,
   encryptText,
+  generateJoinKeyPair,
   randomSaltBase64,
   randomToken,
   sha256Hex,
+  unwrapRoomKeyForRequester,
+  wrapRoomKeyForRequester,
 } from './crypto';
 
 test('E2E encryption round-trips UTF-8 text and rejects wrong password', async () => {
@@ -50,3 +53,41 @@ test('randomToken and sha256Hex produce deterministic hex digests', async () => 
   assert.equal(h1, h2);
   assert.equal(h1.length, 64);
 });
+
+test('public join ECDH key wrap/unwrap securely delivers room key and metadata', async () => {
+  const salt = randomSaltBase64();
+  const roomCrypto = await deriveRoomCrypto('public-room-secret-key-2026', salt, {
+    extractable: true,
+  });
+  const requester = await generateJoinKeyPair();
+  const wrongRequester = await generateJoinKeyPair();
+
+  const wrapped = await wrapRoomKeyForRequester(
+    roomCrypto.key,
+    { fingerprint: roomCrypto.fingerprint, roomTitle: 'Open Lounge' },
+    requester.publicKeyJwk
+  );
+
+  const unwrapped = await unwrapRoomKeyForRequester(
+    wrapped.encryptedRoomKey,
+    wrapped.keyWrapIv,
+    wrapped.approverPubkey,
+    requester.privateKeyJwk
+  );
+
+  assert.equal(unwrapped.fingerprint, roomCrypto.fingerprint);
+  assert.equal(unwrapped.roomTitle, 'Open Lounge');
+
+  const { ciphertext, iv } = await encryptText(roomCrypto.key, 'Welcome to public E2E room');
+  assert.equal(await decryptText(unwrapped.key, ciphertext, iv), 'Welcome to public E2E room');
+
+  await assert.rejects(() =>
+    unwrapRoomKeyForRequester(
+      wrapped.encryptedRoomKey,
+      wrapped.keyWrapIv,
+      wrapped.approverPubkey,
+      wrongRequester.privateKeyJwk
+    )
+  );
+});
+

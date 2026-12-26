@@ -6,8 +6,10 @@ import {
   generateRoomId,
   getPasswordStrength,
   isSafeHttpUrl,
+  MAX_JOIN_NOTE_LENGTH,
   normalizeServerUrl,
   sanitizeFileName,
+  sanitizeJoinNote,
   validateNick,
   validatePassword,
   validateRoomId,
@@ -97,3 +99,11 @@ test('normalizeNickKey and getNickInitials handle whitespace and casing', async 
   assert.equal(getNickInitials('Alice Smith'), 'AS');
   assert.equal(getNickInitials('tux'), 'TU');
 });
+
+test('sanitizeJoinNote trims, strips unsafe control chars, preserves newlines, and caps length', () => {
+  assert.equal(sanitizeJoinNote('  Hello\u0000\u0007 world\nLine 2  '), 'Hello world\nLine 2');
+  assert.equal(sanitizeJoinNote('   '), '');
+  const overlong = 'a'.repeat(MAX_JOIN_NOTE_LENGTH + 40);
+  assert.equal(sanitizeJoinNote(overlong).length, MAX_JOIN_NOTE_LENGTH);
+});
+

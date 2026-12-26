@@ -9,11 +9,14 @@ import {
   Lock,
   LogOut,
   Menu,
+  Palette,
   Paperclip,
+  Reply,
   Send,
   Settings,
   Shield,
   ShieldOff,
+  SmilePlus,
   Trash2,
   UserMinus,
   UserX,
@@ -29,6 +32,7 @@ import {
   type EncryptedMessageRecord,
   type JoinRequestRecord,
   type PublicRoomRecord,
+  type ReplyReference,
   type RoomMember,
   type RoomSettings,
 } from '../types';
@@ -65,6 +69,7 @@ import {
   encryptBytes,
   encryptText,
   randomSaltBase64,
+  wrapRoomKeyForRequester,
 } from '../lib/crypto';
 import {
   formatClockTime,
@@ -80,10 +85,27 @@ import {
   sanitizeFileName,
 } from '../lib/validation';
 import { RoomSettingsModal } from './RoomSettingsModal';
+import { ReactionPicker } from './ReactionPicker';
+import {
+  DEFAULT_APPEARANCE,
+  getFontById,
+  getFontSizeById,
+  getRadiusById,
+  type AppearancePreferences,
+} from '../lib/appearance';
+
+interface AggregatedReaction {
+  emoji: string;
+  count: number;
+  reactedByMe: boolean;
+  reactors: string[];
+}
 
 interface ChatRoomViewProps {
   session: ActiveSession;
   isActiveTab?: boolean;
+  appearance?: AppearancePreferences;
+  onOpenAppearance?: () => void;
   onSessionUpdated?: (next: ActiveSession) => void;
   onRoomMetaUpdate?: (
     roomId: string,
@@ -99,10 +121,23 @@ function areSettingsEqual(a: RoomSettings, b: RoomSettings): boolean {
     a.maxFileMb === b.maxFileMb &&
     a.allowFiles === b.allowFiles &&
     a.allowJoins === b.allowJoins &&
+    a.isPublic === b.isPublic &&
     a.slowModeSeconds === b.slowModeSeconds &&
     a.maxMsgsPerWindow === b.maxMsgsPerWindow &&
     a.passwordVersion === b.passwordVersion
   );
+}
+
+function buildReplyPreview(msg: ChatMessageView): ReplyReference {
+  const raw = msg.messageType === 'file' ? msg.fileMeta?.name ?? 'Encrypted file' : msg.text;
+  const singleLine = raw.replace(/\s+/g, ' ').trim();
+  const preview = singleLine.length > 96 ? `${singleLine.slice(0, 95)}…` : singleLine;
+  return {
+    id: msg.id,
+    senderNick: msg.senderNick,
+    preview: preview || (msg.messageType === 'file' ? 'Encrypted file' : 'Message'),
+    messageType: msg.messageType,
+  };
 }
 
 interface ChatMessageItemProps {
@@ -115,8 +150,17 @@ interface ChatMessageItemProps {
   remainingTtl: string;
   previewUrl?: string;
   isDownloading: boolean;
+  isHighlighted: boolean;
+  reactions: AggregatedReaction[];
+  reactionPickerOpen: boolean;
+  appearance: AppearancePreferences;
   onDelete: (msgId: string) => void;
   onDownload: (msg: ChatMessageView) => void;
+  onReply: (msg: ChatMessageView) => void;
+  onToggleReactionPicker: (msgId: string) => void;
+  onCloseReactionPicker: () => void;
+  onToggleReaction: (msgId: string, emoji: string) => void;
+  onJumpToMessage: (targetId: string) => void;
 }
 
 const ChatMessageItem = React.memo(function ChatMessageItem({
@@ -129,23 +173,112 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
   remainingTtl,
   previewUrl,
   isDownloading,
+  isHighlighted,
+  reactions,
+  reactionPickerOpen,
+  appearance,
   onDelete,
   onDownload,
+  onReply,
+  onToggleReactionPicker,
+  onCloseReactionPicker,
+  onToggleReaction,
+  onJumpToMessage,
 }: ChatMessageItemProps) {
+  const fontOpt = getFontById(appearance.fontFamily);
+  const sizeOpt = getFontSizeById(appearance.fontSize);
+  const radiusOpt = getRadiusById(appearance.bubbleRadius);
+
+  const spacingClass =
+    appearance.density === 'compact'
+      ? sameSenderAsPrev
+        ? 'mt-0.5'
+        : 'mt-2.5 first:mt-0'
+      : appearance.density === 'relaxed'
+        ? sameSenderAsPrev
+          ? 'mt-1.5'
+          : 'mt-5 first:mt-0'
+        : sameSenderAsPrev
+          ? 'mt-0.5'
+          : 'mt-4 first:mt-0';
+
+  const bubblePadClass =
+    appearance.density === 'compact'
+      ? 'px-3 py-1.5 space-y-1'
+      : appearance.density === 'relaxed'
+        ? 'px-4 py-3 space-y-2.5'
+        : 'px-3.5 py-2.5 space-y-2';
+
+  const borderRadiusStyle = isOwn
+    ? `${radiusOpt.radius} ${radiusOpt.radius} ${radiusOpt.tail} ${radiusOpt.radius}`
+    : `${radiusOpt.radius} ${radiusOpt.radius} ${radiusOpt.radius} ${radiusOpt.tail}`;
+
+  const actionButtons = (
+    <div
+      className={`relative mb-1 flex items-center gap-0.5 shrink-0 transition-opacity ${
+        reactionPickerOpen
+          ? 'opacity-100'
+          : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+      }`}
+    >
+      {reactionPickerOpen && (
+        <ReactionPicker
+          align={isOwn ? 'right' : 'left'}
+          onPick={(emoji) => onToggleReaction(msg.id, emoji)}
+          onClose={onCloseReactionPicker}
+        />
+      )}
+      {!msg.decryptFailed && (
+        <>
+          <button
+            type="button"
+            onClick={() => onToggleReactionPicker(msg.id)}
+            aria-label="Add reaction"
+            title="React with emoji"
+            className="p-1 rounded-md text-[var(--q-ink-muted)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors"
+          >
+            <SmilePlus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onReply(msg)}
+            aria-label="Reply to message"
+            title="Reply"
+            className="p-1 rounded-md text-[var(--q-ink-muted)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors"
+          >
+            <Reply className="w-3.5 h-3.5" />
+          </button>
+        </>
+      )}
+      {canDelete && (
+        <button
+          type="button"
+          onClick={() => onDelete(msg.id)}
+          aria-label="Delete message now"
+          title="Delete message"
+          className="p-1 rounded-md text-[var(--q-ink-muted)] hover:text-[#d85c5c] hover:bg-[var(--q-elevated)] transition-colors"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      )}
+    </div>
+  );
+
   return (
     <article
+      id={`msg-${msg.id}`}
       data-testid="chat-message"
-      className={`group flex items-end gap-2.5 ${
+      className={`group flex items-end gap-2 ${
         isOwn ? 'justify-end' : 'justify-start'
-      } ${sameSenderAsPrev ? 'mt-0.5' : 'mt-4 first:mt-0'}`}
+      } ${spacingClass}`}
     >
       {/* Others' avatar column */}
-      {!isOwn && (
+      {!isOwn && appearance.showAvatars && (
         <div className="w-7 shrink-0 flex items-end justify-center">
           {!sameSenderAsPrev && (
             <span
               aria-hidden="true"
-              className="w-7 h-7 rounded-full bg-[#1a1a21] border border-[#2a2a33] text-[10px] font-semibold text-[#c9c9d1] flex items-center justify-center"
+              className="w-7 h-7 rounded-full bg-[var(--q-elevated)] border border-[var(--q-border)] text-[10px] font-semibold text-[var(--q-ink-secondary)] flex items-center justify-center"
             >
               {getNickInitials(msg.senderNick)}
             </span>
@@ -153,17 +286,8 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
         </div>
       )}
 
-      {/* Delete button on left for own messages */}
-      {isOwn && canDelete && (
-        <button
-          type="button"
-          onClick={() => onDelete(msg.id)}
-          aria-label="Delete message now"
-          className="mb-1.5 p-1 rounded text-[#6c6c76] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#d85c5c] transition-opacity shrink-0"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-        </button>
-      )}
+      {/* Action buttons on left for own messages */}
+      {isOwn && actionButtons}
 
       <div
         className={`flex flex-col min-w-0 max-w-[min(78%,680px)] ${
@@ -172,28 +296,58 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
       >
         {!sameSenderAsPrev && !isOwn && (
           <div className="flex items-center gap-1.5 px-1 pb-1 text-xs">
-            <span className="font-semibold text-[#d6d6de] truncate">
+            <span className="font-semibold text-[var(--q-ink-secondary)] truncate">
               {msg.senderNick}
             </span>
             {isSenderAdmin && (
-              <span className="text-[11px] text-[#9a9aa4]">· admin</span>
+              <span className="text-[11px] text-[var(--q-ink-muted)]">· admin</span>
             )}
           </div>
         )}
 
         <div
-          className={`px-3.5 py-2.5 space-y-2 ${
+          className={`${bubblePadClass} border transition-colors ${
+            isHighlighted ? 'q-reply-flash' : ''
+          } ${
             isOwn
-              ? 'bg-[#dcdce2] text-[#0c0c0e] rounded-2xl rounded-br-sm'
-              : 'bg-[#15151a] border border-[#24242c] text-[#ededef] rounded-2xl rounded-bl-sm'
+              ? 'bg-[var(--q-self-bg)] text-[var(--q-self-text)] border-[var(--q-self-border)]'
+              : 'bg-[var(--q-other-bg)] text-[var(--q-other-text)] border-[var(--q-other-border)]'
           }`}
+          style={{
+            borderRadius: borderRadiusStyle,
+            fontFamily: fontOpt.stack,
+          }}
         >
+          {/* Replied message quote */}
+          {msg.replyTo && (
+            <button
+              type="button"
+              onClick={() => onJumpToMessage(msg.replyTo!.id)}
+              title="Jump to replied message"
+              className={`w-full text-left pl-2.5 pr-2 py-1.5 rounded-md border-l-2 transition-opacity hover:opacity-100 opacity-85 ${
+                isOwn
+                  ? 'border-current/45 bg-black/10'
+                  : 'border-[var(--q-accent)]/60 bg-[var(--q-canvas)]/60'
+              }`}
+            >
+              <span className="flex items-center gap-1 text-[11px] font-semibold leading-tight truncate">
+                <Reply className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                <span className="truncate">{msg.replyTo.senderNick}</span>
+              </span>
+              <span className="block text-[11px] leading-snug opacity-80 truncate mt-0.5">
+                {msg.replyTo.messageType === 'file' ? 'File: ' : ''}
+                {msg.replyTo.preview}
+              </span>
+            </button>
+          )}
+
           {msg.messageType === 'text' ? (
             <p
-              className={`text-sm leading-relaxed whitespace-pre-wrap break-words ${
+              style={{ fontSize: sizeOpt.px, lineHeight: sizeOpt.lineHeight }}
+              className={`whitespace-pre-wrap break-words ${
                 msg.decryptFailed
                   ? isOwn
-                    ? 'text-[#7c4e12] italic'
+                    ? 'opacity-80 italic'
                     : 'text-[#d2943a] italic'
                   : ''
               }`}
@@ -205,30 +359,20 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
               <div
                 className={`flex items-center justify-between gap-4 rounded-xl px-3 py-2 border ${
                   isOwn
-                    ? 'bg-[#cdced7] border-[#b4b6c3]'
-                    : 'bg-[#0c0c0e] border-[#26262f]'
+                    ? 'bg-black/12 border-current/20'
+                    : 'bg-[var(--q-canvas)] border-[var(--q-border)]'
                 }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <FileText
-                    className={`w-4 h-4 shrink-0 ${
-                      isOwn ? 'text-[#3c3c46]' : 'text-[#9a9aa4]'
-                    }`}
+                    className="w-4 h-4 shrink-0 opacity-75"
                     aria-hidden="true"
                   />
                   <div className="min-w-0">
-                    <p
-                      className={`text-xs font-semibold truncate ${
-                        isOwn ? 'text-[#0c0c0e]' : 'text-[#ededef]'
-                      }`}
-                    >
+                    <p className="text-xs font-semibold truncate">
                       {msg.fileMeta?.name ?? msg.text}
                     </p>
-                    <p
-                      className={`text-[11px] font-mono tabular-nums ${
-                        isOwn ? 'text-[#484852]' : 'text-[#6c6c76]'
-                      }`}
-                    >
+                    <p className="text-[11px] font-mono tabular-nums opacity-70">
                       Encrypted file
                       {msg.fileMeta ? ` · ${formatBytes(msg.fileMeta.size)}` : ''}
                     </p>
@@ -240,8 +384,8 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
                   onClick={() => onDownload(msg)}
                   className={`h-7 px-2.5 inline-flex items-center gap-1 rounded-md text-xs font-medium transition-colors shrink-0 whitespace-nowrap ${
                     isOwn
-                      ? 'bg-[#0c0c0e] text-[#ededef] hover:bg-[#1f1f26]'
-                      : 'border border-[#2e2e38] bg-[#17171b] text-[#ededef] hover:border-[#4a4a56]'
+                      ? 'bg-[var(--q-canvas)] text-[var(--q-ink)] hover:opacity-90'
+                      : 'border border-[var(--q-border-strong)] bg-[var(--q-elevated)] text-[var(--q-ink)] hover:opacity-90'
                   }`}
                 >
                   <Download className="w-3 h-3" aria-hidden="true" />
@@ -252,46 +396,69 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
                 <img
                   src={previewUrl}
                   alt={msg.fileMeta?.name ?? 'Decrypted image'}
-                  className="max-h-72 rounded-xl border border-[#232329] object-contain"
+                  className="max-h-72 rounded-xl border border-[var(--q-border)] object-contain"
                 />
               )}
             </div>
           )}
 
           <div
-            className={`flex items-center justify-end gap-1.5 text-[10px] font-mono tabular-nums leading-none ${
-              isOwn ? 'text-[#50505c]' : 'text-[#6c6c76]'
-            }`}
+            className="flex items-center justify-end gap-1.5 text-[10px] font-mono tabular-nums leading-none"
+            style={{ color: isOwn ? 'var(--q-self-muted)' : 'var(--q-ink-muted)' }}
           >
             <time>{formatClockTime(msg.createdAt)}</time>
-            <span aria-hidden="true">·</span>
-            <span
-              className={
-                expiring
-                  ? isOwn
-                    ? 'text-[#92580e] font-semibold'
-                    : 'text-[#d2943a]'
-                  : ''
-              }
-              title="Time remaining until 24-hour auto-deletion"
-            >
-              {remainingTtl}
-            </span>
+            {appearance.showTtl && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={
+                    expiring
+                      ? isOwn
+                        ? appearance.paletteId === 'obsidian'
+                          ? 'font-semibold text-[#92580e]'
+                          : 'font-semibold text-[#e6b364]'
+                        : 'text-[#d2943a]'
+                      : ''
+                  }
+                  title="Time remaining until 24-hour auto-deletion"
+                >
+                  {remainingTtl}
+                </span>
+              </>
+            )}
           </div>
         </div>
+
+        {/* Emoji reaction pills */}
+        {reactions.length > 0 && (
+          <div
+            className={`mt-1 flex flex-wrap items-center gap-1 px-0.5 ${
+              isOwn ? 'justify-end' : 'justify-start'
+            }`}
+          >
+            {reactions.map((r) => (
+              <button
+                key={r.emoji}
+                type="button"
+                onClick={() => onToggleReaction(msg.id, r.emoji)}
+                title={`${r.reactors.join(', ')}${r.reactedByMe ? ' (click to remove)' : ' (click to react)'}`}
+                aria-pressed={r.reactedByMe}
+                className={`inline-flex items-center gap-1 h-6 px-2 rounded-full border text-xs transition-colors ${
+                  r.reactedByMe
+                    ? 'border-[var(--q-accent)]/60 bg-[var(--q-elevated)] text-[var(--q-ink)]'
+                    : 'border-[var(--q-border)] bg-[var(--q-surface)] text-[var(--q-ink-secondary)] hover:border-[var(--q-border-strong)] hover:text-[var(--q-ink)]'
+                }`}
+              >
+                <span className="font-emoji text-[13px] leading-none">{r.emoji}</span>
+                <span className="font-mono text-[11px] tabular-nums leading-none">{r.count}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* Delete button on right for others' messages (admin only) */}
-      {!isOwn && canDelete && (
-        <button
-          type="button"
-          onClick={() => onDelete(msg.id)}
-          aria-label="Delete message now"
-          className="mb-1.5 p-1 rounded text-[#6c6c76] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#d85c5c] transition-opacity shrink-0"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-        </button>
-      )}
+      {/* Action buttons on right for others' messages */}
+      {!isOwn && actionButtons}
     </article>
   );
 });
@@ -299,6 +466,8 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
 export function ChatRoomView({
   session,
   isActiveTab = true,
+  appearance = DEFAULT_APPEARANCE,
+  onOpenAppearance,
   onSessionUpdated,
   onRoomMetaUpdate,
   onExit,
@@ -330,7 +499,11 @@ export function ChatRoomView({
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
   const [cooldownUntilMs, setCooldownUntilMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [replyingTo, setReplyingTo] = useState<ChatMessageView | null>(null);
+  const [openReactionPickerId, setOpenReactionPickerId] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
+  const highlightTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const streamRef = useRef<HTMLElement | null>(null);
@@ -449,6 +622,31 @@ export function ChatRoomView({
       try {
         const plainJson = await decryptText(key, record.ciphertext, record.iv);
         const parsed = JSON.parse(plainJson) as DecryptedMessagePayload;
+        const validReply =
+          parsed.replyTo &&
+          typeof parsed.replyTo.id === 'string' &&
+          typeof parsed.replyTo.senderNick === 'string'
+            ? {
+                id: parsed.replyTo.id,
+                senderNick: parsed.replyTo.senderNick,
+                preview: typeof parsed.replyTo.preview === 'string' ? parsed.replyTo.preview : '',
+                messageType:
+                  parsed.replyTo.messageType === 'file' ? ('file' as const) : ('text' as const),
+              }
+            : undefined;
+        const validReaction =
+          parsed.reaction &&
+          typeof parsed.reaction.targetId === 'string' &&
+          typeof parsed.reaction.emoji === 'string' &&
+          parsed.reaction.emoji.trim().length > 0 &&
+          parsed.reaction.emoji.length <= 16 &&
+          (parsed.reaction.action === 'add' || parsed.reaction.action === 'remove')
+            ? {
+                targetId: parsed.reaction.targetId,
+                emoji: parsed.reaction.emoji,
+                action: parsed.reaction.action,
+              }
+            : undefined;
         const view: ChatMessageView = {
           id: record.id,
           senderSessionId: record.senderSessionId,
@@ -457,6 +655,8 @@ export function ChatRoomView({
           text: parsed.text ?? '',
           fileId: record.fileId,
           fileMeta: parsed.fileMeta,
+          replyTo: validReply,
+          reaction: validReaction,
           createdAt: record.createdAt,
           expiresAt: record.expiresAt,
         };
@@ -523,6 +723,9 @@ export function ChatRoomView({
     return () => {
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
       }
       for (const url of Object.values(previewUrlsRef.current)) {
         URL.revokeObjectURL(url);
@@ -660,7 +863,11 @@ export function ChatRoomView({
             if (!showLoader && !isActiveTabRef.current) {
               let unreadDelta = 0;
               for (const m of next) {
-                if (!knownMessageIdsRef.current.has(m.id) && m.senderSessionId !== mySessionId) {
+                if (
+                  !knownMessageIdsRef.current.has(m.id) &&
+                  m.senderSessionId !== mySessionId &&
+                  !m.reaction
+                ) {
                   unreadDelta += 1;
                 }
               }
@@ -755,7 +962,12 @@ export function ChatRoomView({
               if (prev.some((m) => m.id === view.id)) return prev;
               return [...prev, view];
             });
-            if (isNew && !isActiveTabRef.current && record.senderSessionId !== mySessionId) {
+            if (
+              isNew &&
+              !isActiveTabRef.current &&
+              record.senderSessionId !== mySessionId &&
+              !view.reaction
+            ) {
               onRoomMetaUpdateRef.current?.(roomId, { unreadDelta: 1 });
             }
           });
@@ -966,12 +1178,14 @@ export function ChatRoomView({
     }
 
     setSending(true);
+    const replyRef = replyingTo ? buildReplyPreview(replyingTo) : undefined;
     try {
       const payload: DecryptedMessagePayload = {
         text,
         senderNick: session.nick,
         senderSessionId: session.sessionId,
         sentAt: new Date().toISOString(),
+        ...(replyRef ? { replyTo: replyRef } : {}),
       };
       const { ciphertext, iv } = await encryptText(session.key, JSON.stringify(payload));
       const record = await sendEncryptedMessage(session.server, session.roomId, session.memberToken, {
@@ -988,6 +1202,7 @@ export function ChatRoomView({
       }
 
       setDraft('');
+      setReplyingTo(null);
       knownMessageIdsRef.current.add(record.id);
       const localView: ChatMessageView = {
         id: record.id,
@@ -996,6 +1211,7 @@ export function ChatRoomView({
         messageType: 'text',
         text,
         fileId: null,
+        replyTo: replyRef,
         createdAt: record.createdAt,
         expiresAt: record.expiresAt,
       };
@@ -1028,8 +1244,37 @@ export function ChatRoomView({
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void submitMessage();
+    } else if (e.key === 'Escape' && replyingTo) {
+      e.preventDefault();
+      setReplyingTo(null);
     }
   };
+
+  const handleStartReply = useCallback((msg: ChatMessageView) => {
+    setReplyingTo(msg);
+    setOpenReactionPickerId(null);
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
+  }, []);
+
+  const handleJumpToMessage = useCallback(
+    (targetId: string) => {
+      const el = document.getElementById(`msg-${targetId}`);
+      if (!el) {
+        showNotice('info', 'The original message is no longer available (expired or deleted).');
+        return;
+      }
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      setHighlightedMsgId(targetId);
+      highlightTimerRef.current = window.setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightedMsgId((prev) => (prev === targetId ? null : prev));
+      }, 1500);
+    },
+    [showNotice]
+  );
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1067,12 +1312,14 @@ export function ChatRoomView({
         sizeBytes: file.size,
       });
 
+      const replyRef = replyingTo ? buildReplyPreview(replyingTo) : undefined;
       const payload: DecryptedMessagePayload = {
         text: cleanName,
         senderNick: session.nick,
         senderSessionId: session.sessionId,
         sentAt: new Date().toISOString(),
         fileMeta: metaObj,
+        ...(replyRef ? { replyTo: replyRef } : {}),
       };
       const encMsg = await encryptText(session.key, JSON.stringify(payload));
       const record = await sendEncryptedMessage(session.server, session.roomId, session.memberToken, {
@@ -1089,6 +1336,7 @@ export function ChatRoomView({
         setCooldownUntilMs(sentAtMs + settings.slowModeSeconds * 1000);
       }
 
+      setReplyingTo(null);
       knownMessageIdsRef.current.add(record.id);
       const localView: ChatMessageView = {
         id: record.id,
@@ -1098,6 +1346,7 @@ export function ChatRoomView({
         text: cleanName,
         fileId: uploaded.fileId,
         fileMeta: metaObj,
+        replyTo: replyRef,
         createdAt: record.createdAt,
         expiresAt: record.expiresAt,
       };
@@ -1168,7 +1417,39 @@ export function ChatRoomView({
   const handleDecision = async (req: JoinRequestRecord, decision: 'approved' | 'rejected') => {
     if (!isAdmin) return;
     try {
-      await decideJoinRequest(session.server, session.roomId, req.id, decision, authAdminToken);
+      let wrappedKey:
+        | { encryptedRoomKey: string; keyWrapIv: string; approverPubkey: string }
+        | undefined;
+      if (decision === 'approved' && req.isPublicJoin) {
+        if (!req.requesterPubkey) {
+          showNotice('error', 'Missing applicant public key. Ask them to resend the request.');
+          return;
+        }
+        if (!sessionRef.current.key.extractable) {
+          showNotice(
+            'error',
+            'Your session key is locked in memory. Open Group settings and confirm the group password to approve public applicants.'
+          );
+          return;
+        }
+        wrappedKey = await wrapRoomKeyForRequester(
+          sessionRef.current.key,
+          {
+            fingerprint: sessionRef.current.fingerprint,
+            roomTitle: roomTitleRef.current,
+          },
+          req.requesterPubkey
+        );
+      }
+
+      await decideJoinRequest(
+        session.server,
+        session.roomId,
+        req.id,
+        decision,
+        authAdminToken,
+        wrappedKey
+      );
       setPendingRequests((prev) => prev.filter((r) => r.id !== req.id));
       showNotice(
         'info',
@@ -1284,13 +1565,35 @@ export function ChatRoomView({
     maxFileMb: number;
     allowFiles: boolean;
     allowJoins: boolean;
+    isPublic: boolean;
+    unlockPassword?: string;
     slowModeSeconds: number;
     maxMsgsPerWindow: number;
   }) => {
+    let activeKey = sessionRef.current.key;
+    let unlockedSession: ActiveSession | null = null;
+    if (patch.isPublic && !activeKey.extractable && patch.unlockPassword) {
+      const derived = await deriveRoomCrypto(patch.unlockPassword, roomSalt, {
+        extractable: true,
+      });
+      await verifyRotatedPassword(
+        session.server,
+        session.roomId,
+        session.memberToken,
+        derived.passwordVerifier
+      );
+      activeKey = derived.key;
+      unlockedSession = {
+        ...sessionRef.current,
+        key: derived.key,
+        fingerprint: derived.fingerprint,
+      };
+    }
+
     let titleCiphertext: string | undefined;
     let titleIv: string | undefined;
     if (patch.roomTitle) {
-      const enc = await encryptText(session.key, patch.roomTitle);
+      const enc = await encryptText(activeKey, patch.roomTitle);
       titleCiphertext = enc.ciphertext;
       titleIv = enc.iv;
     }
@@ -1299,6 +1602,7 @@ export function ChatRoomView({
       maxFileMb: patch.maxFileMb,
       allowFiles: patch.allowFiles,
       allowJoins: patch.allowJoins,
+      isPublic: patch.isPublic,
       slowModeSeconds: patch.slowModeSeconds,
       maxMsgsPerWindow: patch.maxMsgsPerWindow,
       titleCiphertext,
@@ -1310,14 +1614,19 @@ export function ChatRoomView({
       setRoomTitle(patch.roomTitle);
       roomTitleRef.current = patch.roomTitle;
       onRoomMetaUpdateRef.current?.(session.roomId, { title: patch.roomTitle });
-      onSessionUpdatedRef.current?.({ ...sessionRef.current, roomTitle: patch.roomTitle });
+    }
+    if (unlockedSession || patch.roomTitle) {
+      onSessionUpdatedRef.current?.({
+        ...(unlockedSession ?? sessionRef.current),
+        roomTitle: patch.roomTitle ?? roomTitleRef.current,
+      });
     }
   };
 
   const handleRotatePassword = async (newPassword: string, clearMessages: boolean) => {
     const newSalt = randomSaltBase64(16);
     const derived = await deriveRoomCrypto(newPassword, newSalt, {
-      extractable: sessionRef.current.rememberSession !== false,
+      extractable: settings.isPublic || sessionRef.current.rememberSession !== false,
     });
     const encTitle = await encryptText(derived.key, roomTitle);
 
@@ -1383,12 +1692,129 @@ export function ChatRoomView({
   };
 
   const visibleMessages = useMemo(
-    () => messages.filter((m) => !isExpired(m.expiresAt, nowMs)),
+    () => messages.filter((m) => !m.reaction && !isExpired(m.expiresAt, nowMs)),
     [messages, nowMs]
+  );
+
+  const reactionsByTarget = useMemo(() => {
+    const byTarget = new Map<string, Map<string, Map<string, string>>>();
+    const reactionEvents = messages
+      .filter((m) => m.reaction && !isExpired(m.expiresAt, nowMs))
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+
+    for (const ev of reactionEvents) {
+      const r = ev.reaction!;
+      let emojiMap = byTarget.get(r.targetId);
+      if (!emojiMap) {
+        emojiMap = new Map();
+        byTarget.set(r.targetId, emojiMap);
+      }
+      let senders = emojiMap.get(r.emoji);
+      if (!senders) {
+        senders = new Map();
+        emojiMap.set(r.emoji, senders);
+      }
+      if (r.action === 'add') {
+        senders.set(ev.senderSessionId, ev.senderNick || 'Member');
+      } else {
+        senders.delete(ev.senderSessionId);
+      }
+    }
+
+    const result: Record<string, AggregatedReaction[]> = {};
+    for (const [targetId, emojiMap] of byTarget.entries()) {
+      const list: AggregatedReaction[] = [];
+      for (const [emoji, senders] of emojiMap.entries()) {
+        if (senders.size === 0) continue;
+        list.push({
+          emoji,
+          count: senders.size,
+          reactedByMe: senders.has(session.sessionId),
+          reactors: Array.from(senders.values()),
+        });
+      }
+      if (list.length > 0) {
+        result[targetId] = list;
+      }
+    }
+    return result;
+  }, [messages, nowMs, session.sessionId]);
+
+  const handleToggleReaction = useCallback(
+    async (targetId: string, emoji: string) => {
+      setOpenReactionPickerId(null);
+      if (needsReauth) return;
+      if (cooldownRemainingSec > 0) {
+        showNotice('error', `Please wait ${cooldownRemainingSec}s before reacting.`);
+        return;
+      }
+      const existing = reactionsByTarget[targetId]?.find((r) => r.emoji === emoji);
+      const action: 'add' | 'remove' = existing?.reactedByMe ? 'remove' : 'add';
+      const current = sessionRef.current;
+
+      try {
+        const reactionPayload = { targetId, emoji, action };
+        const payload: DecryptedMessagePayload = {
+          text: '',
+          senderNick: current.nick,
+          senderSessionId: current.sessionId,
+          sentAt: new Date().toISOString(),
+          reaction: reactionPayload,
+        };
+        const { ciphertext, iv } = await encryptText(current.key, JSON.stringify(payload));
+        const record = await sendEncryptedMessage(
+          current.server,
+          current.roomId,
+          current.memberToken,
+          {
+            senderSessionId: current.sessionId,
+            messageType: 'text',
+            ciphertext,
+            iv,
+          }
+        );
+
+        const sentAtMs = Date.now();
+        lastLocalSendMsRef.current = sentAtMs;
+        if (!isAdmin && settings.slowModeSeconds > 0) {
+          setCooldownUntilMs(sentAtMs + settings.slowModeSeconds * 1000);
+        }
+
+        knownMessageIdsRef.current.add(record.id);
+        const localEvent: ChatMessageView = {
+          id: record.id,
+          senderSessionId: record.senderSessionId,
+          senderNick: current.nick,
+          messageType: 'text',
+          text: '',
+          fileId: null,
+          reaction: reactionPayload,
+          createdAt: record.createdAt,
+          expiresAt: record.expiresAt,
+        };
+        let keyCache = decryptCacheRef.current.get(current.key);
+        if (!keyCache) {
+          keyCache = new Map();
+          decryptCacheRef.current.set(current.key, keyCache);
+        }
+        keyCache.set(record.id, localEvent);
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === record.id)) return prev;
+          return [...prev, localEvent];
+        });
+      } catch (err) {
+        if (err instanceof SendMessageError && err.retryAfterSeconds && err.retryAfterSeconds > 0) {
+          setCooldownUntilMs(Date.now() + err.retryAfterSeconds * 1000);
+        }
+        showNotice('error', err instanceof Error ? err.message : 'Failed to send reaction.');
+      }
+    },
+    [cooldownRemainingSec, isAdmin, needsReauth, reactionsByTarget, settings.slowModeSeconds, showNotice]
   );
 
   const policySummary = useMemo(() => {
     const parts = [`${members.length} ${members.length === 1 ? 'member' : 'members'}`];
+    if (settings.isPublic) parts.push('Public');
     parts.push(settings.allowFiles ? `Max ${settings.maxFileMb} MB` : 'Files off');
     if (settings.slowModeSeconds > 0) parts.push(`Slow ${settings.slowModeSeconds}s`);
     if (!settings.allowJoins) parts.push('Joins locked');
@@ -1396,16 +1822,16 @@ export function ChatRoomView({
   }, [members.length, settings]);
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-[#111114] text-[#ededef]">
+    <div className="flex flex-col h-full bg-[var(--q-surface)] text-[var(--q-ink)]">
       {/* Room header */}
-      <div className="px-4 py-4 border-b border-[#232329] space-y-3 shrink-0">
+      <div className="px-4 py-4 border-b border-[var(--q-border)] space-y-3 shrink-0">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-sm font-semibold text-[#ededef] truncate">{roomTitle}</span>
+          <span className="text-sm font-semibold text-[var(--q-ink)] truncate">{roomTitle}</span>
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
             aria-label="Close sidebar"
-            className="lg:hidden p-1.5 rounded-md text-[#9a9aa4] hover:text-[#ededef]"
+            className="lg:hidden p-1.5 rounded-md text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)]"
           >
             <X className="w-4 h-4" />
           </button>
@@ -1413,8 +1839,8 @@ export function ChatRoomView({
 
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <p className="text-[11px] text-[#6c6c76]">Group ID</p>
-            <p className="text-sm font-mono tabular-nums text-[#ededef] tracking-wider">
+            <p className="text-[11px] text-[var(--q-ink-muted)]">Group ID</p>
+            <p className="text-sm font-mono tabular-nums text-[var(--q-ink)] tracking-wider">
               {formatRoomId(session.roomId)}
             </p>
           </div>
@@ -1422,20 +1848,20 @@ export function ChatRoomView({
             type="button"
             onClick={handleCopyRoomId}
             aria-label="Copy 10-digit group ID"
-            className="p-2 rounded-md text-[#9a9aa4] hover:text-[#ededef] hover:bg-[#1a1a20] transition-colors shrink-0"
+            className="p-2 rounded-md text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors shrink-0"
           >
             {copiedId ? <Check className="w-4 h-4 text-[#3ea374]" /> : <Copy className="w-4 h-4" />}
           </button>
         </div>
 
-        <div className="space-y-1.5 pt-2 border-t border-[#1e1e24] text-[11px] text-[#6c6c76]">
+        <div className="space-y-1.5 pt-2 border-t border-[var(--q-border)] text-[11px] text-[var(--q-ink-muted)]">
           <div className="flex items-center justify-between gap-2">
             <span>Fingerprint</span>
-            <span className="font-mono tabular-nums text-[#9a9aa4]">{session.fingerprint}</span>
+            <span className="font-mono tabular-nums text-[var(--q-ink-secondary)]">{session.fingerprint}</span>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span>Session</span>
-            <span className="text-[#9a9aa4]">
+            <span className="text-[var(--q-ink-secondary)]">
               {session.rememberSession !== false ? 'Saved on device' : 'Memory only'}
             </span>
           </div>
@@ -1447,30 +1873,42 @@ export function ChatRoomView({
         {isAdmin && (
           <section className="space-y-2" aria-label="Pending join requests">
             <div className="flex items-center justify-between px-1.5">
-              <h2 className="text-xs font-medium text-[#9a9aa4]">Pending requests</h2>
+              <h2 className="text-xs font-medium text-[var(--q-ink-secondary)]">Pending requests</h2>
               <span className="text-xs font-mono tabular-nums text-[#d2943a]">
                 {pendingRequests.length}
               </span>
             </div>
 
             {pendingRequests.length === 0 ? (
-              <p className="px-1.5 text-xs text-[#6c6c76]">No pending requests.</p>
+              <p className="px-1.5 text-xs text-[var(--q-ink-muted)]">No pending requests.</p>
             ) : (
-              <div className="divide-y divide-[#232329] border-t border-b border-[#232329]">
+              <div className="divide-y divide-[var(--q-border)] border-t border-b border-[var(--q-border)]">
                 {pendingRequests.map((req) => (
                   <div key={req.id} className="py-2.5 px-1.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-[#ededef] truncate">{req.nick}</span>
-                      <span className="text-[11px] font-mono tabular-nums text-[#6c6c76]">
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        <span className="text-sm font-medium text-[var(--q-ink)] truncate">{req.nick}</span>
+                        {req.isPublicJoin && (
+                          <span className="text-[10px] font-medium text-[#3ea374] shrink-0">
+                            public
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] font-mono tabular-nums text-[var(--q-ink-muted)] shrink-0">
                         {formatClockTime(req.createdAt)}
                       </span>
                     </div>
+                    {req.note && (
+                      <p className="text-xs leading-relaxed text-[var(--q-ink-secondary)] bg-[var(--q-canvas)] border border-[var(--q-border)] rounded-md px-2.5 py-1.5 whitespace-pre-wrap break-words">
+                        {req.note}
+                      </p>
+                    )}
                     <div className="grid grid-cols-2 gap-1.5">
                       <button
                         type="button"
                         onClick={() => handleDecision(req, 'approved')}
                         aria-label={`Approve ${req.nick}`}
-                        className="h-7 inline-flex items-center justify-center gap-1 rounded-md bg-[#ededef] hover:bg-white text-[#0c0c0e] text-xs font-semibold transition-colors whitespace-nowrap"
+                        className="h-7 inline-flex items-center justify-center gap-1 rounded-md bg-[var(--q-accent)] hover:bg-[var(--q-accent-hover)] text-[var(--q-accent-text)] text-xs font-semibold transition-colors whitespace-nowrap"
                       >
                         <Check className="w-3.5 h-3.5" aria-hidden="true" />
                         Approve
@@ -1479,7 +1917,7 @@ export function ChatRoomView({
                         type="button"
                         onClick={() => handleDecision(req, 'rejected')}
                         aria-label={`Reject ${req.nick}`}
-                        className="h-7 inline-flex items-center justify-center gap-1 rounded-md bg-[#17171b] border border-[#2a2a32] hover:border-[#d85c5c] hover:text-[#f0b4b4] text-xs text-[#9a9aa4] transition-colors whitespace-nowrap"
+                        className="h-7 inline-flex items-center justify-center gap-1 rounded-md bg-[var(--q-elevated)] border border-[var(--q-border)] hover:border-[#d85c5c] hover:text-[#f0b4b4] text-xs text-[var(--q-ink-secondary)] transition-colors whitespace-nowrap"
                       >
                         <UserX className="w-3.5 h-3.5" aria-hidden="true" />
                         Reject
@@ -1495,8 +1933,8 @@ export function ChatRoomView({
         {/* Active members */}
         <section className="space-y-1.5" aria-label="Group members">
           <div className="flex items-center justify-between px-1.5">
-            <h2 className="text-xs font-medium text-[#9a9aa4]">Members</h2>
-            <span className="text-xs font-mono tabular-nums text-[#6c6c76]">{members.length}</span>
+            <h2 className="text-xs font-medium text-[var(--q-ink-secondary)]">Members</h2>
+            <span className="text-xs font-mono tabular-nums text-[var(--q-ink-muted)]">{members.length}</span>
           </div>
           <ul className="space-y-0.5">
             {members.map((member) => {
@@ -1511,21 +1949,21 @@ export function ChatRoomView({
               return (
                 <li
                   key={member.sessionId}
-                  className="group flex items-center justify-between gap-2 px-1.5 py-2 rounded-md hover:bg-[#17171b] transition-colors"
+                  className="group flex items-center justify-between gap-2 px-1.5 py-2 rounded-md hover:bg-[var(--q-elevated)] transition-colors"
                 >
                   <div className="min-w-0 flex items-center gap-2">
-                    <span className="w-6 h-6 rounded-md bg-[#1c1c23] border border-[#282832] text-[10px] font-semibold text-[#c9c9d1] flex items-center justify-center shrink-0">
+                    <span className="w-6 h-6 rounded-md bg-[var(--q-elevated)] border border-[var(--q-border)] text-[10px] font-semibold text-[var(--q-ink-secondary)] flex items-center justify-center shrink-0">
                       {getNickInitials(member.nick)}
                     </span>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <span className="text-sm text-[#ededef] truncate">{member.nick}</span>
-                        {isSelf && <span className="text-[11px] text-[#6c6c76] shrink-0">you</span>}
+                        <span className="text-sm text-[var(--q-ink)] truncate">{member.nick}</span>
+                        {isSelf && <span className="text-[11px] text-[var(--q-ink-muted)] shrink-0">you</span>}
                       </div>
                       {(member.role === 'admin' || isMuted) && (
-                        <div className="flex items-center gap-1.5 text-[11px] text-[#6c6c76]">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--q-ink-muted)]">
                           {member.role === 'admin' && (
-                            <span className="text-[#9a9aa4]">
+                            <span className="text-[var(--q-ink-secondary)]">
                               {member.isOwner ? 'founder' : 'admin'}
                             </span>
                           )}
@@ -1542,7 +1980,7 @@ export function ChatRoomView({
                         onClick={() => handleToggleRole(member)}
                         title={member.role === 'admin' ? 'Remove admin role' : 'Make admin'}
                         aria-label={member.role === 'admin' ? `Demote ${member.nick}` : `Make ${member.nick} admin`}
-                        className="p-1.5 rounded text-[#6c6c76] hover:text-[#ededef] hover:bg-[#232329] transition-colors"
+                        className="p-1.5 rounded text-[var(--q-ink-muted)] hover:text-[var(--q-ink)] hover:bg-[var(--q-border)] transition-colors"
                       >
                         {member.role === 'admin' ? (
                           <ShieldOff className="w-3.5 h-3.5" />
@@ -1557,8 +1995,8 @@ export function ChatRoomView({
                         aria-label={isMuted ? `Unmute ${member.nick}` : `Mute ${member.nick}`}
                         className={`p-1.5 rounded transition-colors ${
                           isMuted
-                            ? 'text-[#d2943a] hover:text-[#ededef] hover:bg-[#232329]'
-                            : 'text-[#6c6c76] hover:text-[#d2943a] hover:bg-[#232329]'
+                            ? 'text-[#d2943a] hover:text-[var(--q-ink)] hover:bg-[var(--q-border)]'
+                            : 'text-[var(--q-ink-muted)] hover:text-[#d2943a] hover:bg-[var(--q-border)]'
                         }`}
                       >
                         {isMuted ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
@@ -1568,7 +2006,7 @@ export function ChatRoomView({
                         onClick={() => handleKick(member)}
                         title="Remove from group"
                         aria-label={`Remove ${member.nick}`}
-                        className="p-1.5 rounded text-[#6c6c76] hover:text-[#d85c5c] hover:bg-[#232329] transition-colors"
+                        className="p-1.5 rounded text-[var(--q-ink-muted)] hover:text-[#d85c5c] hover:bg-[var(--q-border)] transition-colors"
                       >
                         <UserMinus className="w-3.5 h-3.5" />
                       </button>
@@ -1582,7 +2020,20 @@ export function ChatRoomView({
       </div>
 
       {/* Bottom controls */}
-      <div className="p-3 border-t border-[#232329] space-y-2 shrink-0">
+      <div className="p-3 border-t border-[var(--q-border)] space-y-2 shrink-0">
+        {onOpenAppearance && (
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarOpen(false);
+              onOpenAppearance();
+            }}
+            className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--q-border)] bg-[var(--q-elevated)] hover:border-[var(--q-border-strong)] text-xs font-medium text-[var(--q-ink)] transition-colors"
+          >
+            <Palette className="w-3.5 h-3.5" aria-hidden="true" />
+            Appearance &amp; font
+          </button>
+        )}
         {isAdmin && (
           <button
             type="button"
@@ -1590,7 +2041,7 @@ export function ChatRoomView({
               setSidebarOpen(false);
               setSettingsOpen(true);
             }}
-            className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md border border-[#2a2a32] bg-[#17171b] hover:border-[#40404c] text-xs font-medium text-[#ededef] transition-colors"
+            className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--q-border)] bg-[var(--q-elevated)] hover:border-[var(--q-border-strong)] text-xs font-medium text-[var(--q-ink)] transition-colors"
           >
             <Settings className="w-3.5 h-3.5" aria-hidden="true" />
             Group settings
@@ -1600,7 +2051,7 @@ export function ChatRoomView({
           type="button"
           disabled={leaving}
           onClick={() => void handleLeaveSelf()}
-          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md text-xs font-medium text-[#9a9aa4] hover:text-[#f0b4b4] hover:bg-[#d85c5c]/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md text-xs font-medium text-[var(--q-ink-secondary)] hover:text-[#f0b4b4] hover:bg-[#d85c5c]/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
           {leaving ? 'Leaving...' : 'Leave this group'}
@@ -1610,16 +2061,16 @@ export function ChatRoomView({
   );
 
   return (
-    <div className="flex-1 flex min-w-0 h-full overflow-hidden bg-[#0c0c0e] text-[#ededef]">
+    <div className="flex-1 flex min-w-0 h-full overflow-hidden bg-[var(--q-canvas)] text-[var(--q-ink)]">
       {/* Desktop room sidebar */}
-      <aside className="hidden lg:block w-[264px] border-r border-[#232329] shrink-0 h-full">
+      <aside className="hidden lg:block w-[264px] border-r border-[var(--q-border)] shrink-0 h-full">
         {sidebarContent}
       </aside>
 
       {/* Mobile sidebar drawer */}
       {sidebarOpen && (
         <div className="fixed inset-0 z-40 lg:hidden flex">
-          <div className="w-[272px] max-w-[85vw] h-full border-r border-[#232329] shrink-0">
+          <div className="w-[272px] max-w-[85vw] h-full border-r border-[var(--q-border)] shrink-0">
             {sidebarContent}
           </div>
           <div className="flex-1 bg-black/70" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
@@ -1629,21 +2080,21 @@ export function ChatRoomView({
       {/* Full-width main chat pane */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Top bar */}
-        <header className="h-14 px-4 sm:px-6 lg:px-7 border-b border-[#232329] bg-[#0c0c0e] flex items-center justify-between gap-4 shrink-0">
+        <header className="h-14 px-4 sm:px-6 lg:px-7 border-b border-[var(--q-border)] bg-[var(--q-canvas)] flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
               aria-label="Open group panel"
-              className="lg:hidden p-2 -ml-1 rounded-md text-[#9a9aa4] hover:text-[#ededef] hover:bg-[#17171b]"
+              className="lg:hidden p-2 -ml-1 rounded-md text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)]"
             >
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-baseline gap-2.5 min-w-0">
-              <h1 className="text-sm sm:text-[15px] font-semibold text-[#ededef] truncate">
+              <h1 className="text-sm sm:text-[15px] font-semibold text-[var(--q-ink)] truncate">
                 {roomTitle}
               </h1>
-              <span className="hidden md:inline text-xs text-[#6c6c76] truncate whitespace-nowrap tabular-nums">
+              <span className="hidden md:inline text-xs text-[var(--q-ink-muted)] truncate whitespace-nowrap tabular-nums">
                 {policySummary}
               </span>
             </div>
@@ -1659,12 +2110,24 @@ export function ChatRoomView({
                 {pendingRequests.length} pending
               </button>
             )}
+            {onOpenAppearance && (
+              <button
+                type="button"
+                onClick={onOpenAppearance}
+                aria-label="Open appearance settings"
+                title="Theme, font & chat appearance"
+                className="h-8 px-2.5 sm:px-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--q-border)] hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Palette className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Appearance</span>
+              </button>
+            )}
             {isAdmin && (
               <button
                 type="button"
                 onClick={() => setSettingsOpen(true)}
                 aria-label="Open group settings"
-                className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md border border-[#232329] hover:border-[#3a3a45] text-xs text-[#9a9aa4] hover:text-[#ededef] transition-colors whitespace-nowrap shrink-0"
+                className="h-8 px-2.5 sm:px-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--q-border)] hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
               >
                 <Settings className="w-3.5 h-3.5" aria-hidden="true" />
                 <span className="hidden sm:inline">Settings</span>
@@ -1673,7 +2136,7 @@ export function ChatRoomView({
             <button
               type="button"
               onClick={handleManualPurge}
-              className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md border border-[#232329] hover:border-[#3a3a45] text-xs text-[#9a9aa4] hover:text-[#ededef] transition-colors whitespace-nowrap shrink-0"
+              className="h-8 px-2.5 sm:px-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--q-border)] hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
             >
               <Clock className="w-3.5 h-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Purge expired</span>
@@ -1685,10 +2148,10 @@ export function ChatRoomView({
         {notice && (
           <div
             role={notice.kind === 'error' ? 'alert' : 'status'}
-            className={`px-4 sm:px-6 lg:px-7 py-2 text-xs border-b border-[#232329] flex items-center justify-between gap-4 shrink-0 ${
+            className={`px-4 sm:px-6 lg:px-7 py-2 text-xs border-b border-[var(--q-border)] flex items-center justify-between gap-4 shrink-0 ${
               notice.kind === 'error'
                 ? 'bg-[#d85c5c]/10 text-[#f0b4b4]'
-                : 'bg-[#17171b] text-[#ededef]'
+                : 'bg-[var(--q-elevated)] text-[var(--q-ink)]'
             }`}
           >
             <span>{notice.text}</span>
@@ -1696,7 +2159,7 @@ export function ChatRoomView({
               type="button"
               onClick={() => setNotice(null)}
               aria-label="Close notification"
-              className="p-0.5 text-[#9a9aa4] hover:text-[#ededef]"
+              className="p-0.5 text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)]"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1712,29 +2175,29 @@ export function ChatRoomView({
           {loading ? (
             <div className="space-y-4 py-2">
               <div className="flex flex-col items-start gap-2">
-                <div className="h-3 w-24 rounded bg-[#17171b]" />
-                <div className="h-12 w-72 rounded-2xl rounded-bl-sm bg-[#15151a]" />
+                <div className="h-3 w-24 rounded bg-[var(--q-elevated)]" />
+                <div className="h-12 w-72 rounded-2xl rounded-bl-sm bg-[var(--q-other-bg)]" />
               </div>
               <div className="flex flex-col items-end gap-2">
-                <div className="h-11 w-64 rounded-2xl rounded-br-sm bg-[#23232a]" />
+                <div className="h-11 w-64 rounded-2xl rounded-br-sm bg-[var(--q-elevated)]" />
               </div>
             </div>
           ) : visibleMessages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center gap-3 py-16">
-              <Lock className="w-5 h-5 text-[#6c6c76]" aria-hidden="true" />
+              <Lock className="w-5 h-5 text-[var(--q-ink-muted)]" aria-hidden="true" />
               <div className="space-y-1.5 max-w-md">
-                <p className="text-sm font-medium text-[#ededef]">No messages yet</p>
-                <p className="text-xs leading-relaxed text-[#9a9aa4]">
+                <p className="text-sm font-medium text-[var(--q-ink)]">No messages yet</p>
+                <p className="text-xs leading-relaxed text-[var(--q-ink-secondary)]">
                   Share the Group ID (
-                  <span className="font-mono text-[#ededef] tabular-nums">
+                  <span className="font-mono text-[var(--q-ink)] tabular-nums">
                     {formatRoomId(session.roomId)}
                   </span>
-                  ) and password. Messages and files auto-delete after 24 hours.
+                  ){settings.isPublic ? ' — anyone can request to join with a note.' : ' and password.'} Messages and files auto-delete after 24 hours.
                 </p>
               </div>
             </div>
           ) : (
-            <div className="w-full space-y-1.5">
+            <div className="w-full space-y-1">
               {visibleMessages.map((msg, idx) => {
                 const isOwn = msg.senderSessionId === session.sessionId;
                 const prev = idx > 0 ? visibleMessages[idx - 1] : null;
@@ -1760,8 +2223,19 @@ export function ChatRoomView({
                     remainingTtl={remainingTtl}
                     previewUrl={previewUrl}
                     isDownloading={downloadingFileId === msg.id}
+                    isHighlighted={highlightedMsgId === msg.id}
+                    reactions={reactionsByTarget[msg.id] ?? []}
+                    reactionPickerOpen={openReactionPickerId === msg.id}
+                    appearance={appearance}
                     onDelete={handleDeleteMessage}
                     onDownload={handleDownloadFile}
+                    onReply={handleStartReply}
+                    onToggleReactionPicker={(id) =>
+                      setOpenReactionPickerId((curr) => (curr === id ? null : id))
+                    }
+                    onCloseReactionPicker={() => setOpenReactionPickerId(null)}
+                    onToggleReaction={handleToggleReaction}
+                    onJumpToMessage={handleJumpToMessage}
                   />
                 );
               })}
@@ -1787,12 +2261,12 @@ export function ChatRoomView({
                   value={reauthPassword}
                   onChange={(e) => setReauthPassword(e.target.value)}
                   placeholder="New group password"
-                  className="flex-1 h-9 px-3 rounded-md bg-[#0c0c0e] border border-[#3a3326] text-sm text-[#ededef] focus:border-[#d2943a] focus:outline-none min-w-0"
+                  className="flex-1 h-9 px-3 rounded-md bg-[var(--q-canvas)] border border-[#3a3326] text-sm text-[var(--q-ink)] focus:border-[#d2943a] focus:outline-none min-w-0"
                 />
                 <button
                   type="submit"
                   disabled={reauthBusy || !reauthPassword}
-                  className="h-9 px-4 rounded-md bg-[#ededef] hover:bg-white disabled:opacity-50 text-[#0c0c0e] text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="h-9 px-4 rounded-md bg-[var(--q-accent)] hover:bg-[var(--q-accent-hover)] disabled:opacity-50 text-[var(--q-accent-text)] text-xs font-semibold whitespace-nowrap shrink-0"
                 >
                   {reauthBusy ? 'Unlocking...' : 'Unlock'}
                 </button>
@@ -1801,7 +2275,32 @@ export function ChatRoomView({
             {reauthError && <p className="mt-2 text-xs text-[#f0b4b4]">{reauthError}</p>}
           </footer>
         ) : (
-          <footer className="border-t border-[#232329] bg-[#0c0c0e] px-4 sm:px-6 lg:px-8 py-3 shrink-0 w-full">
+          <footer className="border-t border-[var(--q-border)] bg-[var(--q-canvas)] px-4 sm:px-6 lg:px-8 py-3 shrink-0 w-full space-y-2">
+            {replyingTo && (
+              <div className="flex items-center justify-between gap-3 pl-3 pr-2 py-2 rounded-lg border border-[var(--q-border)] border-l-2 border-l-[var(--q-accent)] bg-[var(--q-surface)]">
+                <div className="min-w-0 flex items-start gap-2">
+                  <Reply className="w-3.5 h-3.5 mt-0.5 text-[var(--q-ink-secondary)] shrink-0" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-semibold text-[var(--q-ink)] truncate">
+                      Replying to {replyingTo.senderNick}
+                    </p>
+                    <p className="text-xs text-[var(--q-ink-secondary)] truncate">
+                      {replyingTo.messageType === 'file' ? 'File: ' : ''}
+                      {buildReplyPreview(replyingTo).preview}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReplyingTo(null)}
+                  aria-label="Cancel reply"
+                  className="p-1 rounded-md text-[var(--q-ink-muted)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
             <form onSubmit={handleFormSubmit} className="flex items-end gap-2.5 w-full">
               <input
                 ref={fileInputRef}
@@ -1820,7 +2319,7 @@ export function ChatRoomView({
                     ? `Attach file (max ${settings.maxFileMb} MB)`
                     : 'File uploads disabled by admin'
                 }
-                className="h-10 w-10 inline-flex items-center justify-center rounded-lg border border-[#26262e] bg-[#111114] text-[#9a9aa4] hover:text-[#ededef] hover:border-[#3a3a45] disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+                className="h-10 w-10 inline-flex items-center justify-center rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)] text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
               >
                 <Paperclip className="w-4 h-4" />
               </button>
@@ -1832,6 +2331,10 @@ export function ChatRoomView({
                 maxLength={MAX_MESSAGE_LENGTH}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={handleTextareaKeyDown}
+                style={{
+                  fontFamily: getFontById(appearance.fontFamily).stack,
+                  fontSize: getFontSizeById(appearance.fontSize).px,
+                }}
                 placeholder={
                   cooldownRemainingSec > 0
                     ? selfMutedUntilMs > nowMs
@@ -1839,17 +2342,19 @@ export function ChatRoomView({
                       : `Please wait ${cooldownRemainingSec}s before sending...`
                     : uploadingFile
                       ? 'Encrypting and uploading file...'
-                      : 'Write an encrypted message... (Enter to send, Shift+Enter for new line)'
+                      : replyingTo
+                        ? `Reply to ${replyingTo.senderNick}... (Esc to cancel)`
+                        : 'Write an encrypted message... (Enter to send, Shift+Enter for new line)'
                 }
                 aria-label="Encrypted message text"
-                className="flex-1 min-h-[40px] max-h-[140px] px-3.5 py-2.5 rounded-lg bg-[#111114] border border-[#26262e] text-sm leading-snug text-[#ededef] placeholder:text-[#6c6c76] focus:border-[#6c6c76] focus:outline-none transition-colors min-w-0 resize-none"
+                className="flex-1 min-h-[40px] max-h-[140px] px-3.5 py-2.5 rounded-lg bg-[var(--q-surface)] border border-[var(--q-border)] leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:border-[var(--q-border-strong)] focus:outline-none transition-colors min-w-0 resize-none"
               />
 
               <button
                 type="submit"
                 disabled={sending || !draft.trim() || cooldownRemainingSec > 0}
                 aria-label="Send message"
-                className="h-10 px-4 inline-flex items-center justify-center gap-2 rounded-lg bg-[#ededef] hover:bg-white disabled:opacity-40 disabled:cursor-not-allowed text-[#0c0c0e] font-semibold text-sm transition-colors shrink-0 whitespace-nowrap tabular-nums"
+                className="h-10 px-4 inline-flex items-center justify-center gap-2 rounded-lg bg-[var(--q-accent)] hover:bg-[var(--q-accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed text-[var(--q-accent-text)] font-semibold text-sm transition-colors shrink-0 whitespace-nowrap tabular-nums"
               >
                 <Send className="w-4 h-4" aria-hidden="true" />
                 <span className="hidden sm:inline">
@@ -1868,6 +2373,7 @@ export function ChatRoomView({
           roomTitle={roomTitle}
           settings={settings}
           isOwner={isOwner}
+          keyExtractable={session.key.extractable}
           onClose={() => setSettingsOpen(false)}
           onSaveSettings={handleSaveSettings}
           onRotatePassword={handleRotatePassword}

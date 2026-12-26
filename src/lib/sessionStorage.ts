@@ -13,10 +13,13 @@ interface StoredWaitingSession {
   roomTitle: string;
   requestId: string;
   nick: string;
+  note?: string;
+  isPublicJoin?: boolean;
+  requesterPrivateKeyJwk?: JsonWebKey;
   sessionId: string;
   memberToken: string;
   fingerprint: string;
-  keyJwk: JsonWebKey;
+  keyJwk?: JsonWebKey;
   expiresAt?: string;
   savedAt: string;
 }
@@ -93,15 +96,20 @@ function getRecordRoomId(record: StoredSessionRecord): string {
 function validateRecord(raw: unknown): StoredSessionRecord | null {
   if (!raw || typeof raw !== 'object') return null;
   const parsed = raw as Record<string, unknown>;
-  if (
-    (parsed.version !== 1 && parsed.version !== 2) ||
-    !isValidServerConfig(parsed.server) ||
-    !isValidJwk(parsed.keyJwk)
-  ) {
+  if ((parsed.version !== 1 && parsed.version !== 2) || !isValidServerConfig(parsed.server)) {
     return null;
   }
 
   if (parsed.kind === 'waiting') {
+    const isPublicWaiting = parsed.isPublicJoin === true;
+    if (isPublicWaiting) {
+      const priv = parsed.requesterPrivateKeyJwk as Record<string, unknown> | undefined;
+      if (!priv || typeof priv !== 'object' || priv.kty !== 'EC' || priv.crv !== 'P-256' || typeof priv.d !== 'string') {
+        return null;
+      }
+    } else if (!isValidJwk(parsed.keyJwk)) {
+      return null;
+    }
     if (
       !isValidRoomRecord(parsed.room) ||
       typeof parsed.requestId !== 'string' ||
@@ -117,6 +125,10 @@ function validateRecord(raw: unknown): StoredSessionRecord | null {
       return null;
     }
     return parsed as unknown as StoredWaitingSession;
+  }
+
+  if (!isValidJwk(parsed.keyJwk)) {
+    return null;
   }
 
   if (parsed.kind === 'chat') {
@@ -246,8 +258,11 @@ export async function savePendingSession(pending: PendingSession): Promise<void>
   const startGlobal = globalClearEpoch;
   const startEpoch = bumpRoomEpoch(pending.room.id);
   try {
-    const keyJwk = await exportRoomKeyJwk(pending.key);
+    const keyJwk = pending.key ? await exportRoomKeyJwk(pending.key) : undefined;
     if (globalClearEpoch !== startGlobal || roomSaveEpoch.get(pending.room.id) !== startEpoch) {
+      return;
+    }
+    if (!pending.isPublicJoin && !keyJwk) {
       return;
     }
     const payload: StoredWaitingSession = {
@@ -258,6 +273,9 @@ export async function savePendingSession(pending: PendingSession): Promise<void>
       roomTitle: pending.roomTitle,
       requestId: pending.requestId,
       nick: pending.nick,
+      note: pending.note,
+      isPublicJoin: pending.isPublicJoin,
+      requesterPrivateKeyJwk: pending.requesterPrivateKeyJwk,
       sessionId: pending.sessionId,
       memberToken: pending.memberToken,
       fingerprint: pending.fingerprint,
@@ -340,8 +358,8 @@ export async function restoreAllSavedSessions(
     const effectiveServer = currentServerConfig ?? raw.server;
 
     try {
-      const key = await importRoomKeyJwk(raw.keyJwk, true);
       if (raw.kind === 'waiting') {
+        const key = raw.keyJwk ? await importRoomKeyJwk(raw.keyJwk, true) : undefined;
         keptRaw.push(raw);
         restored.push({
           kind: 'waiting',
@@ -351,6 +369,9 @@ export async function restoreAllSavedSessions(
             roomTitle: raw.roomTitle,
             requestId: raw.requestId,
             nick: raw.nick,
+            note: raw.note,
+            isPublicJoin: raw.isPublicJoin,
+            requesterPrivateKeyJwk: raw.requesterPrivateKeyJwk,
             sessionId: raw.sessionId,
             memberToken: raw.memberToken,
             fingerprint: raw.fingerprint,
@@ -360,6 +381,7 @@ export async function restoreAllSavedSessions(
           },
         });
       } else {
+        const key = await importRoomKeyJwk(raw.keyJwk, true);
         keptRaw.push(raw);
         restored.push({
           kind: 'chat',

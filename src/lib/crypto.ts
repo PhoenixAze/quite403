@@ -186,3 +186,150 @@ export async function decryptBytes(
   const data = base64ToBytes(encryptedBase64);
   return globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
 }
+
+export interface PublicJoinKeyEnvelope {
+  keyJwk: JsonWebKey;
+  fingerprint: string;
+  roomTitle: string;
+}
+
+/**
+ * Generates an ephemeral ECDH P-256 keypair for passwordless public-room
+ * join requests. The private key stays strictly on the requester's device.
+ */
+export async function generateJoinKeyPair(): Promise<{
+  publicKeyJwk: string;
+  privateKeyJwk: JsonWebKey;
+}> {
+  const pair = await globalThis.crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveKey']
+  );
+  const [pub, priv] = await Promise.all([
+    globalThis.crypto.subtle.exportKey('jwk', pair.publicKey),
+    globalThis.crypto.subtle.exportKey('jwk', pair.privateKey),
+  ]);
+  return {
+    publicKeyJwk: JSON.stringify({ kty: pub.kty, crv: pub.crv, x: pub.x, y: pub.y }),
+    privateKeyJwk: priv,
+  };
+}
+
+/**
+ * Admin-side: wraps the room AES-256-GCM key and metadata for an approved
+ * public join applicant using a fresh ephemeral ECDH P-256 keypair.
+ */
+export async function wrapRoomKeyForRequester(
+  roomKey: CryptoKey,
+  meta: { fingerprint: string; roomTitle: string },
+  requesterPubkeyJson: string
+): Promise<{
+  encryptedRoomKey: string;
+  keyWrapIv: string;
+  approverPubkey: string;
+}> {
+  const parsedPub = JSON.parse(requesterPubkeyJson) as JsonWebKey;
+  if (parsedPub.kty !== 'EC' || parsedPub.crv !== 'P-256' || !parsedPub.x || !parsedPub.y) {
+    throw new Error('Invalid applicant public key.');
+  }
+
+  const requesterPub = await globalThis.crypto.subtle.importKey(
+    'jwk',
+    { kty: 'EC', crv: 'P-256', x: parsedPub.x, y: parsedPub.y, ext: true },
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+
+  const approverPair = await globalThis.crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveKey']
+  );
+
+  const wrappingKey = await globalThis.crypto.subtle.deriveKey(
+    { name: 'ECDH', public: requesterPub },
+    approverPair.privateKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt']
+  );
+
+  const roomKeyJwk = await exportRoomKeyJwk(roomKey);
+  const envelope: PublicJoinKeyEnvelope = {
+    keyJwk: roomKeyJwk,
+    fingerprint: meta.fingerprint,
+    roomTitle: meta.roomTitle,
+  };
+  const { ciphertext, iv } = await encryptText(wrappingKey, JSON.stringify(envelope));
+  const approverPubJwk = await globalThis.crypto.subtle.exportKey('jwk', approverPair.publicKey);
+
+  return {
+    encryptedRoomKey: ciphertext,
+    keyWrapIv: iv,
+    approverPubkey: JSON.stringify({
+      kty: approverPubJwk.kty,
+      crv: approverPubJwk.crv,
+      x: approverPubJwk.x,
+      y: approverPubJwk.y,
+    }),
+  };
+}
+
+/**
+ * Requester-side: unwraps the room AES-256-GCM key delivered by an admin
+ * upon approval of a public join request.
+ */
+export async function unwrapRoomKeyForRequester(
+  encryptedRoomKey: string,
+  keyWrapIv: string,
+  approverPubkeyJson: string,
+  requesterPrivateKeyJwk: JsonWebKey
+): Promise<{ key: CryptoKey; fingerprint: string; roomTitle: string }> {
+  const parsedApproverPub = JSON.parse(approverPubkeyJson) as JsonWebKey;
+  if (
+    parsedApproverPub.kty !== 'EC' ||
+    parsedApproverPub.crv !== 'P-256' ||
+    !parsedApproverPub.x ||
+    !parsedApproverPub.y
+  ) {
+    throw new Error('Invalid approver public key.');
+  }
+
+  const [approverPub, requesterPriv] = await Promise.all([
+    globalThis.crypto.subtle.importKey(
+      'jwk',
+      { kty: 'EC', crv: 'P-256', x: parsedApproverPub.x, y: parsedApproverPub.y, ext: true },
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      []
+    ),
+    globalThis.crypto.subtle.importKey(
+      'jwk',
+      requesterPrivateKeyJwk,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      ['deriveKey']
+    ),
+  ]);
+
+  const wrappingKey = await globalThis.crypto.subtle.deriveKey(
+    { name: 'ECDH', public: approverPub },
+    requesterPriv,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt']
+  );
+
+  const decryptedJson = await decryptText(wrappingKey, encryptedRoomKey, keyWrapIv);
+  const envelope = JSON.parse(decryptedJson) as PublicJoinKeyEnvelope;
+  const key = await importRoomKeyJwk(envelope.keyJwk, true);
+
+  return {
+    key,
+    fingerprint: envelope.fingerprint,
+    roomTitle: envelope.roomTitle,
+  };
+}
+

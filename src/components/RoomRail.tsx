@@ -1,4 +1,4 @@
-import { Clock, Plus } from 'lucide-react';
+import { Clock, Palette, Plus } from 'lucide-react';
 import { getNickInitials, formatRoomId } from '../lib/validation';
 
 export interface RoomRailItem {
@@ -16,6 +16,7 @@ interface RoomRailProps {
   showingEntry: boolean;
   onSelectRoom: (roomId: string) => void;
   onAddRoom: () => void;
+  onOpenAppearance?: () => void;
 }
 
 export function RoomRail({
@@ -24,11 +25,12 @@ export function RoomRail({
   showingEntry,
   onSelectRoom,
   onAddRoom,
+  onOpenAppearance,
 }: RoomRailProps) {
   return (
     <nav
       aria-label="Open groups"
-      className="flex flex-row lg:flex-col items-center gap-2 px-3 py-2 lg:px-0 lg:py-3.5 bg-[#09090b] border-b lg:border-b-0 lg:border-r border-[#232329] shrink-0 overflow-x-auto lg:overflow-x-visible lg:overflow-y-auto lg:w-[68px]"
+      className="flex flex-row lg:flex-col items-center gap-2 px-3 py-2 lg:px-0 lg:py-3.5 bg-[var(--q-rail)] border-b lg:border-b-0 lg:border-r border-[var(--q-border)] shrink-0 overflow-x-auto lg:overflow-x-visible lg:overflow-y-auto lg:w-[68px]"
     >
       {/* Brand mark on desktop */}
       <button
@@ -41,12 +43,12 @@ export function RoomRail({
           }
         }}
         title="Quite"
-        className="hidden lg:flex w-10 h-10 items-center justify-center rounded-lg text-sm font-bold tracking-tight text-[#ededef] hover:bg-[#17171b] transition-colors shrink-0 mb-1"
+        className="hidden lg:flex w-10 h-10 items-center justify-center rounded-lg text-sm font-bold tracking-tight text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors shrink-0 mb-1"
       >
         Q
       </button>
 
-      <div className="hidden lg:block w-7 h-px bg-[#232329] shrink-0 mb-1" aria-hidden="true" />
+      <div className="hidden lg:block w-7 h-px bg-[var(--q-border)] shrink-0 mb-1" aria-hidden="true" />
 
       {/* Open room icons */}
       <div className="flex flex-row lg:flex-col items-center gap-2 flex-1 lg:flex-none min-w-0">
@@ -62,7 +64,7 @@ export function RoomRail({
               {isActive && (
                 <span
                   aria-hidden="true"
-                  className="hidden lg:block absolute -left-[13px] w-1 h-5 rounded-r-full bg-[#ededef]"
+                  className="hidden lg:block absolute -left-[13px] w-1 h-5 rounded-r-full bg-[var(--q-accent)]"
                 />
               )}
               <button
@@ -73,13 +75,13 @@ export function RoomRail({
                 aria-current={isActive ? 'page' : undefined}
                 className={`relative w-10 h-10 rounded-lg inline-flex items-center justify-center text-xs font-semibold tracking-tight transition-colors select-none ${
                   isActive
-                    ? 'bg-[#ededef] text-[#0c0c0e]'
-                    : 'bg-[#17171b] text-[#c9c9d1] border border-[#26262e] hover:border-[#40404c] hover:text-[#ededef]'
+                    ? 'bg-[var(--q-accent)] text-[var(--q-accent-text)]'
+                    : 'bg-[var(--q-elevated)] text-[var(--q-ink-secondary)] border border-[var(--q-border)] hover:border-[var(--q-border-strong)] hover:text-[var(--q-ink)]'
                 }`}
               >
                 {room.kind === 'waiting' ? (
                   <Clock
-                    className={`w-4 h-4 ${isActive ? 'text-[#0c0c0e]' : 'text-[#d2943a]'}`}
+                    className={`w-4 h-4 ${isActive ? 'text-[var(--q-accent-text)]' : 'text-[#d2943a]'}`}
                     aria-hidden="true"
                   />
                 ) : (
@@ -107,12 +109,25 @@ export function RoomRail({
         aria-label="Join or create another group"
         className={`w-10 h-10 rounded-lg inline-flex items-center justify-center border border-dashed transition-colors shrink-0 lg:mt-1 ${
           showingEntry
-            ? 'bg-[#ededef] text-[#0c0c0e] border-[#ededef]'
-            : 'border-[#32323c] text-[#9a9aa4] hover:border-[#6c6c76] hover:text-[#ededef] hover:bg-[#17171b]'
+            ? 'bg-[var(--q-accent)] text-[var(--q-accent-text)] border-[var(--q-accent)]'
+            : 'border-[var(--q-border-strong)] text-[var(--q-ink-secondary)] hover:border-[var(--q-ink-muted)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)]'
         }`}
       >
         <Plus className="w-4 h-4" aria-hidden="true" />
       </button>
+
+      {/* Personal appearance settings */}
+      {onOpenAppearance && (
+        <button
+          type="button"
+          onClick={onOpenAppearance}
+          title="Appearance & theme"
+          aria-label="Open appearance settings"
+          className="lg:mt-auto w-10 h-10 rounded-lg inline-flex items-center justify-center border border-[var(--q-border)] bg-[var(--q-surface)] text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] hover:bg-[var(--q-elevated)] transition-colors shrink-0"
+        >
+          <Palette className="w-4 h-4" aria-hidden="true" />
+        </button>
+      )}
     </nav>
   );
 }

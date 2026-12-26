@@ -7,6 +7,14 @@ export const MAX_FILE_MB = 100;
 export const MAX_SLOW_MODE_SECONDS = 60;
 export const MIN_MSGS_PER_WINDOW = 2;
 export const MAX_MSGS_PER_WINDOW = 20;
+export const MAX_JOIN_NOTE_LENGTH = 280;
+
+export function sanitizeJoinNote(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, MAX_JOIN_NOTE_LENGTH);
+}
 
 export function validateRoomId(raw: string): { valid: boolean; cleaned: string; error?: string } {
   const cleaned = raw.replace(/\s+/g, '');

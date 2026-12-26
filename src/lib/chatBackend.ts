@@ -57,6 +57,7 @@ export class RelayHttpError extends Error {
 
 export type JoinRequestErrorCode =
   | 'wrong_password'
+  | 'password_required'
   | 'locked_out'
   | 'nick_taken'
   | 'joins_locked'
@@ -112,6 +113,7 @@ function getOrCreateClientId(): string {
 function parseJoinErrorCode(raw: unknown): JoinRequestErrorCode {
   if (
     raw === 'wrong_password' ||
+    raw === 'password_required' ||
     raw === 'locked_out' ||
     raw === 'nick_taken' ||
     raw === 'joins_locked' ||
@@ -183,6 +185,7 @@ function mapRoomSettings(raw: unknown): RoomSettings {
     maxFileMb: typeof s.maxFileMb === 'number' ? s.maxFileMb : typeof s.max_file_mb === 'number' ? s.max_file_mb : DEFAULT_ROOM_SETTINGS.maxFileMb,
     allowFiles: typeof s.allowFiles === 'boolean' ? s.allowFiles : typeof s.allow_files === 'boolean' ? s.allow_files : DEFAULT_ROOM_SETTINGS.allowFiles,
     allowJoins: typeof s.allowJoins === 'boolean' ? s.allowJoins : typeof s.allow_joins === 'boolean' ? s.allow_joins : DEFAULT_ROOM_SETTINGS.allowJoins,
+    isPublic: typeof s.isPublic === 'boolean' ? s.isPublic : typeof s.is_public === 'boolean' ? s.is_public : DEFAULT_ROOM_SETTINGS.isPublic,
     slowModeSeconds: typeof s.slowModeSeconds === 'number' ? s.slowModeSeconds : typeof s.slow_mode_seconds === 'number' ? s.slow_mode_seconds : DEFAULT_ROOM_SETTINGS.slowModeSeconds,
     maxMsgsPerWindow: typeof s.maxMsgsPerWindow === 'number' ? s.maxMsgsPerWindow : typeof s.max_msgs_per_window === 'number' ? s.max_msgs_per_window : DEFAULT_ROOM_SETTINGS.maxMsgsPerWindow,
     passwordVersion: typeof s.passwordVersion === 'number' ? s.passwordVersion : typeof s.password_version === 'number' ? s.password_version : DEFAULT_ROOM_SETTINGS.passwordVersion,
@@ -215,6 +218,7 @@ function mapRoomLookupRow(data: Record<string, unknown>): RoomLookupRecord {
     salt: String(data.salt),
     createdAt: String(data.created_at ?? data.createdAt),
     allowJoins: typeof data.allow_joins === 'boolean' ? data.allow_joins : typeof data.allowJoins === 'boolean' ? data.allowJoins : true,
+    isPublic: typeof data.is_public === 'boolean' ? data.is_public : typeof data.isPublic === 'boolean' ? data.isPublic : false,
     passwordVersion: typeof data.password_version === 'number' ? data.password_version : typeof data.passwordVersion === 'number' ? data.passwordVersion : 1,
   };
 }
@@ -233,12 +237,34 @@ function mapMemberRow(r: Record<string, unknown>): RoomMember {
 function mapJoinRequestRow(row: Record<string, unknown>): JoinRequestRecord {
   return {
     id: String(row.id),
-    roomId: String(row.room_id),
-    sessionId: String(row.session_id),
+    roomId: String(row.room_id ?? row.roomId),
+    sessionId: String(row.session_id ?? row.sessionId),
     nick: String(row.nick),
+    note: typeof row.note === 'string' ? row.note : undefined,
+    isPublicJoin: Boolean(row.is_public_join ?? row.isPublicJoin),
+    requesterPubkey: typeof row.requester_pubkey === 'string'
+      ? row.requester_pubkey
+      : typeof row.requesterPubkey === 'string'
+        ? row.requesterPubkey
+        : undefined,
+    encryptedRoomKey: typeof row.encrypted_room_key === 'string'
+      ? row.encrypted_room_key
+      : typeof row.encryptedRoomKey === 'string'
+        ? row.encryptedRoomKey
+        : undefined,
+    keyWrapIv: typeof row.key_wrap_iv === 'string'
+      ? row.key_wrap_iv
+      : typeof row.keyWrapIv === 'string'
+        ? row.keyWrapIv
+        : undefined,
+    approverPubkey: typeof row.approver_pubkey === 'string'
+      ? row.approver_pubkey
+      : typeof row.approverPubkey === 'string'
+        ? row.approverPubkey
+        : undefined,
     status: row.status === 'approved' || row.status === 'rejected' ? row.status : 'pending',
-    createdAt: String(row.created_at),
-    expiresAt: String(row.expires_at),
+    createdAt: String(row.created_at ?? row.createdAt),
+    expiresAt: String(row.expires_at ?? row.expiresAt),
   };
 }
 
@@ -342,6 +368,7 @@ export async function createRoom(
     memberToken: string;
     adminSessionId: string;
     adminNick: string;
+    isPublic?: boolean;
   }
 ): Promise<PublicRoomRecord> {
   const adminTokenHash = await sha256Hex(params.adminToken);
@@ -360,6 +387,7 @@ export async function createRoom(
         memberTokenHash,
         adminSessionId: params.adminSessionId,
         adminNick: params.adminNick,
+        isPublic: Boolean(params.isPublic),
       }),
     });
     return res.room;
@@ -376,6 +404,7 @@ export async function createRoom(
     p_member_token_hash: memberTokenHash,
     p_admin_session_id: params.adminSessionId,
     p_admin_nick: params.adminNick,
+    p_is_public: Boolean(params.isPublic),
   });
 
   if (error) {
@@ -395,7 +424,9 @@ export async function submitJoinRequest(
     sessionId: string;
     nick: string;
     memberToken: string;
-    passwordVerifier: string;
+    passwordVerifier?: string;
+    note?: string;
+    requesterPubkey?: string;
   }
 ): Promise<{ request: JoinRequestRecord; room: PublicRoomRecord }> {
   const tokenHash = await sha256Hex(params.memberToken);
@@ -410,7 +441,9 @@ export async function submitJoinRequest(
           sessionId: params.sessionId,
           nick: params.nick,
           tokenHash,
-          passwordVerifier: params.passwordVerifier,
+          passwordVerifier: params.passwordVerifier ?? undefined,
+          note: params.note ?? '',
+          requesterPubkey: params.requesterPubkey ?? undefined,
         }),
       }
     );
@@ -437,8 +470,10 @@ export async function submitJoinRequest(
     p_session_id: params.sessionId,
     p_nick: params.nick,
     p_token_hash: tokenHash,
-    p_password_verifier: params.passwordVerifier,
+    p_password_verifier: params.passwordVerifier ?? '',
     p_client_id: getOrCreateClientId(),
+    p_note: params.note ?? '',
+    p_requester_pubkey: params.requesterPubkey ?? null,
   });
 
   if (error) {
@@ -578,13 +613,26 @@ export async function decideJoinRequest(
   roomId: string,
   requestId: string,
   decision: 'approved' | 'rejected',
-  adminOrMemberToken: string
+  adminOrMemberToken: string,
+  wrappedKey?: {
+    encryptedRoomKey: string;
+    keyWrapIv: string;
+    approverPubkey: string;
+  }
 ): Promise<void> {
   if (config.mode === 'relay') {
     await relayFetch(
       config.url,
       `/api/relay/rooms/${encodeURIComponent(roomId)}/join-requests/${encodeURIComponent(requestId)}/decision`,
-      { method: 'POST', body: JSON.stringify({ decision }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          decision,
+          encryptedRoomKey: wrappedKey?.encryptedRoomKey,
+          keyWrapIv: wrappedKey?.keyWrapIv,
+          approverPubkey: wrappedKey?.approverPubkey,
+        }),
+      },
       adminOrMemberToken
     );
     return;
@@ -596,6 +644,9 @@ export async function decideJoinRequest(
     p_request_id: requestId,
     p_decision: decision,
     p_admin_token: adminOrMemberToken,
+    p_encrypted_room_key: wrappedKey?.encryptedRoomKey ?? null,
+    p_key_wrap_iv: wrappedKey?.keyWrapIv ?? null,
+    p_approver_pubkey: wrappedKey?.approverPubkey ?? null,
   });
   if (error) throw new Error(`Failed to apply decision: ${error.message}`);
 }
@@ -766,6 +817,7 @@ export async function updateRoomSettings(
     maxFileMb: number;
     allowFiles: boolean;
     allowJoins: boolean;
+    isPublic: boolean;
     slowModeSeconds: number;
     maxMsgsPerWindow: number;
     titleCiphertext: string;
@@ -793,6 +845,7 @@ export async function updateRoomSettings(
     p_max_msgs_per_window: patch.maxMsgsPerWindow ?? null,
     p_title_ciphertext: patch.titleCiphertext ?? null,
     p_title_iv: patch.titleIv ?? null,
+    p_is_public: typeof patch.isPublic === 'boolean' ? patch.isPublic : null,
   });
   if (error) throw new Error(error.message);
   return mapRoomRow(data as Record<string, unknown>);

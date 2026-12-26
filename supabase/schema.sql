@@ -37,6 +37,7 @@ create table if not exists public.rooms (
   max_file_mb integer not null default 10 check (max_file_mb between 1 and 100),
   allow_files boolean not null default true,
   allow_joins boolean not null default true,
+  is_public boolean not null default false,
   slow_mode_seconds integer not null default 1 check (slow_mode_seconds between 0 and 60),
   max_msgs_per_window integer not null default 6 check (max_msgs_per_window between 2 and 20),
   password_version integer not null default 1 check (password_version >= 1),
@@ -47,6 +48,7 @@ create table if not exists public.rooms (
 alter table public.rooms add column if not exists max_file_mb integer not null default 10;
 alter table public.rooms add column if not exists allow_files boolean not null default true;
 alter table public.rooms add column if not exists allow_joins boolean not null default true;
+alter table public.rooms add column if not exists is_public boolean not null default false;
 alter table public.rooms add column if not exists slow_mode_seconds integer not null default 1;
 alter table public.rooms add column if not exists max_msgs_per_window integer not null default 6;
 alter table public.rooms add column if not exists password_version integer not null default 1;
@@ -73,11 +75,25 @@ create table if not exists public.join_requests (
   room_id text not null references public.rooms(id) on delete cascade,
   session_id text not null check (char_length(session_id) between 8 and 80),
   nick text not null check (char_length(nick) between 2 and 24),
+  note text not null default '' check (char_length(note) <= 280),
+  is_public_join boolean not null default false,
+  requester_pubkey text check (requester_pubkey is null or char_length(requester_pubkey) <= 1024),
+  encrypted_room_key text check (encrypted_room_key is null or char_length(encrypted_room_key) <= 4096),
+  key_wrap_iv text check (key_wrap_iv is null or char_length(key_wrap_iv) <= 256),
+  approver_pubkey text check (approver_pubkey is null or char_length(approver_pubkey) <= 1024),
   token_hash text not null check (token_hash ~ '^[0-9a-f]{64}$'),
   status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
   created_at timestamptz not null default now(),
   expires_at timestamptz not null default (now() + interval '24 hours')
 );
+
+-- Idempotent migrations for existing join_requests table
+alter table public.join_requests add column if not exists note text not null default '';
+alter table public.join_requests add column if not exists is_public_join boolean not null default false;
+alter table public.join_requests add column if not exists requester_pubkey text;
+alter table public.join_requests add column if not exists encrypted_room_key text;
+alter table public.join_requests add column if not exists key_wrap_iv text;
+alter table public.join_requests add column if not exists approver_pubkey text;
 
 -- 4. Encrypted file metadata
 create table if not exists public.encrypted_files (
@@ -244,6 +260,7 @@ as $$
         'max_file_mb', p_room.max_file_mb,
         'allow_files', p_room.allow_files,
         'allow_joins', p_room.allow_joins,
+        'is_public', p_room.is_public,
         'slow_mode_seconds', p_room.slow_mode_seconds,
         'max_msgs_per_window', p_room.max_msgs_per_window,
         'password_version', p_room.password_version
@@ -261,6 +278,7 @@ as $$
         'max_file_mb', p_room.max_file_mb,
         'allow_files', p_room.allow_files,
         'allow_joins', p_room.allow_joins,
+        'is_public', p_room.is_public,
         'slow_mode_seconds', p_room.slow_mode_seconds,
         'max_msgs_per_window', p_room.max_msgs_per_window,
         'password_version', p_room.password_version
@@ -299,6 +317,7 @@ begin
     'salt', v_room.salt,
     'created_at', v_room.created_at,
     'allow_joins', v_room.allow_joins,
+    'is_public', v_room.is_public,
     'password_version', v_room.password_version
   );
 end;
@@ -338,7 +357,8 @@ create or replace function public.sessiz_create_room(
   p_admin_token_hash text,
   p_member_token_hash text,
   p_admin_session_id text,
-  p_admin_nick text
+  p_admin_nick text,
+  p_is_public boolean default false
 )
 returns jsonb
 language plpgsql
@@ -362,10 +382,10 @@ begin
   end if;
 
   insert into public.rooms (
-    id, title_ciphertext, title_iv, salt, password_verifier, admin_token_hash, admin_session_id
+    id, title_ciphertext, title_iv, salt, password_verifier, admin_token_hash, admin_session_id, is_public
   )
   values (
-    p_id, p_title_ciphertext, p_title_iv, p_salt, p_password_verifier, p_admin_token_hash, p_admin_session_id
+    p_id, p_title_ciphertext, p_title_iv, p_salt, p_password_verifier, p_admin_token_hash, p_admin_session_id, coalesce(p_is_public, false)
   )
   returning * into v_room;
 
@@ -383,7 +403,9 @@ create or replace function public.sessiz_submit_join_request(
   p_nick text,
   p_token_hash text,
   p_password_verifier text,
-  p_client_id text default ''
+  p_client_id text default '',
+  p_note text default '',
+  p_requester_pubkey text default null
 )
 returns jsonb
 language plpgsql
@@ -396,6 +418,8 @@ declare
   v_lock_interval constant interval := interval '15 minutes';
   v_room public.rooms%rowtype;
   v_nick text := regexp_replace(btrim(coalesce(p_nick, '')), '\s+', ' ', 'g');
+  v_note text := left(btrim(coalesce(p_note, '')), 280);
+  v_is_public_join boolean := (p_password_verifier is null or btrim(p_password_verifier) = '');
   v_pending_count integer := 0;
   v_client_scope text;
   v_global_scope text := '__room_global__';
@@ -412,7 +436,7 @@ begin
   if char_length(v_nick) < 2 or char_length(v_nick) > 24 then
     return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Nickname must be between 2 and 24 characters.');
   end if;
-  if p_token_hash !~ '^[0-9a-f]{64}$' or p_password_verifier !~ '^[0-9a-f]{64}$' then
+  if p_token_hash !~ '^[0-9a-f]{64}$' then
     return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Invalid request data.');
   end if;
 
@@ -425,95 +449,108 @@ begin
     return jsonb_build_object('ok', false, 'error_code', 'joins_locked', 'message', 'The admin has temporarily paused new joins for this group.');
   end if;
 
-  v_client_scope := 'cli:' || left(public._sessiz_sha256_hex(coalesce(nullif(btrim(p_client_id), ''), 'default')), 24);
-
-  select * into v_client_attempt from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
-  if found and v_client_attempt.locked_until is not null and v_client_attempt.locked_until > now() then
-    return jsonb_build_object(
-      'ok', false,
-      'error_code', 'locked_out',
-      'locked_until', v_client_attempt.locked_until,
-      'remaining_attempts', 0,
-      'message', 'Too many wrong password attempts. Joining this group is temporarily locked.'
-    );
-  end if;
-
-  select * into v_global_attempt from public.join_attempts where room_id = p_room_id and scope_key = v_global_scope;
-  if found and v_global_attempt.locked_until is not null and v_global_attempt.locked_until > now() then
-    return jsonb_build_object(
-      'ok', false,
-      'error_code', 'locked_out',
-      'locked_until', v_global_attempt.locked_until,
-      'remaining_attempts', 0,
-      'message', 'Too many failed attempts recorded. This group is temporarily in protection mode.'
-    );
-  end if;
-
-  if v_room.password_verifier <> p_password_verifier then
-    v_next_client := coalesce(
-      case when v_client_attempt.locked_until is not null and v_client_attempt.locked_until <= now() then 0 else v_client_attempt.failed_count end,
-      0
-    ) + 1;
-    v_next_global := coalesce(
-      case when v_global_attempt.locked_until is not null and v_global_attempt.locked_until <= now() then 0 else v_global_attempt.failed_count end,
-      0
-    ) + 1;
-
-    v_lock_until := now() + v_lock_interval;
-
-    if v_next_client >= v_max_client_attempts then
-      insert into public.join_attempts (room_id, scope_key, failed_count, locked_until, updated_at)
-      values (p_room_id, v_client_scope, 0, v_lock_until, now())
-      on conflict (room_id, scope_key) do update
-        set failed_count = 0, locked_until = v_lock_until, updated_at = now();
-    else
-      insert into public.join_attempts (room_id, scope_key, failed_count, locked_until, updated_at)
-      values (p_room_id, v_client_scope, v_next_client, null, now())
-      on conflict (room_id, scope_key) do update
-        set failed_count = v_next_client, locked_until = null, updated_at = now();
+  if v_is_public_join then
+    if not v_room.is_public then
+      return jsonb_build_object('ok', false, 'error_code', 'password_required', 'message', 'This group requires a password to join.');
+    end if;
+    if p_requester_pubkey is null or char_length(p_requester_pubkey) < 20 or char_length(p_requester_pubkey) > 1024 then
+      return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'A valid public key is required to request entry to a public group.');
+    end if;
+  else
+    if p_password_verifier !~ '^[0-9a-f]{64}$' then
+      return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Invalid request data.');
     end if;
 
-    if v_next_global >= v_max_global_attempts then
-      insert into public.join_attempts (room_id, scope_key, failed_count, locked_until, updated_at)
-      values (p_room_id, v_global_scope, 0, v_lock_until, now())
-      on conflict (room_id, scope_key) do update
-        set failed_count = 0, locked_until = v_lock_until, updated_at = now();
-    else
-      insert into public.join_attempts (room_id, scope_key, failed_count, locked_until, updated_at)
-      values (p_room_id, v_global_scope, v_next_global, null, now())
-      on conflict (room_id, scope_key) do update
-        set failed_count = v_next_global, locked_until = null, updated_at = now();
-    end if;
+    v_client_scope := 'cli:' || left(public._sessiz_sha256_hex(coalesce(nullif(btrim(p_client_id), ''), 'default')), 24);
 
-    if v_next_client >= v_max_client_attempts then
+    select * into v_client_attempt from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
+    if found and v_client_attempt.locked_until is not null and v_client_attempt.locked_until > now() then
       return jsonb_build_object(
         'ok', false,
         'error_code', 'locked_out',
-        'locked_until', v_lock_until,
+        'locked_until', v_client_attempt.locked_until,
         'remaining_attempts', 0,
-        'message', '5 consecutive wrong password attempts. Joining this group is locked for 15 minutes.'
+        'message', 'Too many wrong password attempts. Joining this group is temporarily locked.'
       );
     end if;
 
-    if v_next_global >= v_max_global_attempts then
+    select * into v_global_attempt from public.join_attempts where room_id = p_room_id and scope_key = v_global_scope;
+    if found and v_global_attempt.locked_until is not null and v_global_attempt.locked_until > now() then
       return jsonb_build_object(
         'ok', false,
         'error_code', 'locked_out',
-        'locked_until', v_lock_until,
+        'locked_until', v_global_attempt.locked_until,
         'remaining_attempts', 0,
-        'message', 'Too many failed attempts recorded. This group is locked for 15 minutes.'
+        'message', 'Too many failed attempts recorded. This group is temporarily in protection mode.'
       );
     end if;
 
-    return jsonb_build_object(
-      'ok', false,
-      'error_code', 'wrong_password',
-      'remaining_attempts', greatest(0, v_max_client_attempts - v_next_client),
-      'message', format('Incorrect group password. Remaining attempts: %s', greatest(0, v_max_client_attempts - v_next_client))
-    );
-  end if;
+    if v_room.password_verifier <> p_password_verifier then
+      v_next_client := coalesce(
+        case when v_client_attempt.locked_until is not null and v_client_attempt.locked_until <= now() then 0 else v_client_attempt.failed_count end,
+        0
+      ) + 1;
+      v_next_global := coalesce(
+        case when v_global_attempt.locked_until is not null and v_global_attempt.locked_until <= now() then 0 else v_global_attempt.failed_count end,
+        0
+      ) + 1;
 
-  delete from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
+      v_lock_until := now() + v_lock_interval;
+
+      if v_next_client >= v_max_client_attempts then
+        insert into public.join_attempts (room_id, scope_key, failed_count, locked_until, updated_at)
+        values (p_room_id, v_client_scope, 0, v_lock_until, now())
+        on conflict (room_id, scope_key) do update
+          set failed_count = 0, locked_until = v_lock_until, updated_at = now();
+      else
+        insert into public.join_attempts (room_id, scope_key, failed_count, locked_until, updated_at)
+        values (p_room_id, v_client_scope, v_next_client, null, now())
+        on conflict (room_id, scope_key) do update
+          set failed_count = v_next_client, locked_until = null, updated_at = now();
+      end if;
+
+      if v_next_global >= v_max_global_attempts then
+        insert into public.join_attempts (room_id, scope_key, failed_count, locked_until, updated_at)
+        values (p_room_id, v_global_scope, 0, v_lock_until, now())
+        on conflict (room_id, scope_key) do update
+          set failed_count = 0, locked_until = v_lock_until, updated_at = now();
+      else
+        insert into public.join_attempts (room_id, scope_key, failed_count, locked_until, updated_at)
+        values (p_room_id, v_global_scope, v_next_global, null, now())
+        on conflict (room_id, scope_key) do update
+          set failed_count = v_next_global, locked_until = null, updated_at = now();
+      end if;
+
+      if v_next_client >= v_max_client_attempts then
+        return jsonb_build_object(
+          'ok', false,
+          'error_code', 'locked_out',
+          'locked_until', v_lock_until,
+          'remaining_attempts', 0,
+          'message', '5 consecutive wrong password attempts. Joining this group is locked for 15 minutes.'
+        );
+      end if;
+
+      if v_next_global >= v_max_global_attempts then
+        return jsonb_build_object(
+          'ok', false,
+          'error_code', 'locked_out',
+          'locked_until', v_lock_until,
+          'remaining_attempts', 0,
+          'message', 'Too many failed attempts recorded. This group is locked for 15 minutes.'
+        );
+      end if;
+
+      return jsonb_build_object(
+        'ok', false,
+        'error_code', 'wrong_password',
+        'remaining_attempts', greatest(0, v_max_client_attempts - v_next_client),
+        'message', format('Incorrect group password. Remaining attempts: %s', greatest(0, v_max_client_attempts - v_next_client))
+      );
+    end if;
+
+    delete from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
+  end if;
 
   -- Enforce unique case-insensitive nickname against active members & pending join requests
   if exists (
@@ -547,8 +584,14 @@ begin
     return jsonb_build_object('ok', false, 'error_code', 'too_many_requests', 'message', 'This group currently has too many pending requests.');
   end if;
 
-  insert into public.join_requests (room_id, session_id, nick, token_hash, status, expires_at)
-  values (p_room_id, p_session_id, v_nick, p_token_hash, 'pending', now() + interval '24 hours')
+  insert into public.join_requests (
+    room_id, session_id, nick, note, is_public_join, requester_pubkey, token_hash, status, expires_at
+  )
+  values (
+    p_room_id, p_session_id, v_nick, v_note, v_is_public_join,
+    case when v_is_public_join then p_requester_pubkey else null end,
+    p_token_hash, 'pending', now() + interval '24 hours'
+  )
   returning * into v_req;
 
   return jsonb_build_object(
@@ -558,6 +601,8 @@ begin
       'room_id', v_req.room_id,
       'session_id', v_req.session_id,
       'nick', v_req.nick,
+      'note', v_req.note,
+      'is_public_join', v_req.is_public_join,
       'status', v_req.status,
       'created_at', v_req.created_at,
       'expires_at', v_req.expires_at
@@ -629,6 +674,11 @@ begin
     'room_id', v_req.room_id,
     'session_id', v_req.session_id,
     'nick', v_req.nick,
+    'note', v_req.note,
+    'is_public_join', v_req.is_public_join,
+    'encrypted_room_key', v_req.encrypted_room_key,
+    'key_wrap_iv', v_req.key_wrap_iv,
+    'approver_pubkey', v_req.approver_pubkey,
     'status', v_req.status,
     'created_at', v_req.created_at,
     'expires_at', v_req.expires_at
@@ -658,6 +708,9 @@ begin
         'room_id', r.room_id,
         'session_id', r.session_id,
         'nick', r.nick,
+        'note', r.note,
+        'is_public_join', r.is_public_join,
+        'requester_pubkey', r.requester_pubkey,
         'status', r.status,
         'created_at', r.created_at,
         'expires_at', r.expires_at
@@ -676,7 +729,10 @@ create or replace function public.sessiz_decide_join_request(
   p_room_id text,
   p_request_id uuid,
   p_decision text,
-  p_admin_token text
+  p_admin_token text,
+  p_encrypted_room_key text default null,
+  p_key_wrap_iv text default null,
+  p_approver_pubkey text default null
 )
 returns boolean
 language plpgsql
@@ -701,6 +757,14 @@ begin
   end if;
 
   if p_decision = 'approved' then
+    if v_req.is_public_join and (
+      p_encrypted_room_key is null or btrim(p_encrypted_room_key) = ''
+      or p_key_wrap_iv is null or btrim(p_key_wrap_iv) = ''
+      or p_approver_pubkey is null or btrim(p_approver_pubkey) = ''
+    ) then
+      raise exception 'Encrypted room key envelope is required to approve a public join request';
+    end if;
+
     select count(*) into v_member_count from public.members where room_id = p_room_id;
     if v_member_count >= 100 then
       raise exception 'Group member limit (100) reached';
@@ -716,7 +780,12 @@ begin
       raise exception 'Nickname is already taken by an active member';
     end if;
 
-    update public.join_requests set status = 'approved' where id = p_request_id;
+    update public.join_requests set
+      status = 'approved',
+      encrypted_room_key = case when v_req.is_public_join then p_encrypted_room_key else encrypted_room_key end,
+      key_wrap_iv = case when v_req.is_public_join then p_key_wrap_iv else key_wrap_iv end,
+      approver_pubkey = case when v_req.is_public_join then p_approver_pubkey else approver_pubkey end
+    where id = p_request_id;
 
     insert into public.members (room_id, session_id, nick, role, token_hash)
     values (p_room_id, v_req.session_id, v_req.nick, 'member', v_req.token_hash)
@@ -919,7 +988,8 @@ create or replace function public.sessiz_update_room_settings(
   p_slow_mode_seconds integer default null,
   p_max_msgs_per_window integer default null,
   p_title_ciphertext text default null,
-  p_title_iv text default null
+  p_title_iv text default null,
+  p_is_public boolean default null
 )
 returns jsonb
 language plpgsql
@@ -937,6 +1007,7 @@ begin
     max_file_mb = case when p_max_file_mb is not null then least(100, greatest(1, p_max_file_mb)) else max_file_mb end,
     allow_files = coalesce(p_allow_files, allow_files),
     allow_joins = coalesce(p_allow_joins, allow_joins),
+    is_public = coalesce(p_is_public, is_public),
     slow_mode_seconds = case when p_slow_mode_seconds is not null then least(60, greatest(0, p_slow_mode_seconds)) else slow_mode_seconds end,
     max_msgs_per_window = case when p_max_msgs_per_window is not null then least(20, greatest(2, p_max_msgs_per_window)) else max_msgs_per_window end,
     title_ciphertext = coalesce(nullif(p_title_ciphertext, ''), title_ciphertext),
@@ -1523,22 +1594,26 @@ end;
 $$;
 
 -- Permissions (RPC functions only)
+drop function if exists public.sessiz_create_room(text, text, text, text, text, text, text, text, text);
 drop function if exists public.sessiz_submit_join_request(text, text, text, text, text);
+drop function if exists public.sessiz_submit_join_request(text, text, text, text, text, text);
+drop function if exists public.sessiz_decide_join_request(text, uuid, text, text);
+drop function if exists public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text);
 grant execute on function public.sessiz_lookup_room(text) to anon, authenticated;
 grant execute on function public.sessiz_get_room_state(text, text) to anon, authenticated;
-grant execute on function public.sessiz_create_room(text, text, text, text, text, text, text, text, text) to anon, authenticated;
-grant execute on function public.sessiz_submit_join_request(text, text, text, text, text, text) to anon, authenticated;
+grant execute on function public.sessiz_create_room(text, text, text, text, text, text, text, text, text, boolean) to anon, authenticated;
+grant execute on function public.sessiz_submit_join_request(text, text, text, text, text, text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_verify_room_password(text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_check_join_request(text, uuid, text) to anon, authenticated;
 grant execute on function public.sessiz_cancel_join_request(text, uuid, text) to anon, authenticated;
 grant execute on function public.sessiz_list_pending_requests(text, text) to anon, authenticated;
-grant execute on function public.sessiz_decide_join_request(text, uuid, text, text) to anon, authenticated;
+grant execute on function public.sessiz_decide_join_request(text, uuid, text, text, text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_list_members(text, text) to anon, authenticated;
 grant execute on function public.sessiz_set_member_role(text, text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_mute_member(text, text, integer, text) to anon, authenticated;
 grant execute on function public.sessiz_remove_member(text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_leave_room(text, text) to anon, authenticated;
-grant execute on function public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text) to anon, authenticated;
+grant execute on function public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text, boolean) to anon, authenticated;
 grant execute on function public.sessiz_rotate_password(text, text, text, text, text, text, boolean) to anon, authenticated;
 grant execute on function public.sessiz_clear_messages(text, text) to anon, authenticated;
 grant execute on function public.sessiz_reset_lockouts(text, text) to anon, authenticated;

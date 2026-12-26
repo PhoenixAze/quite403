@@ -28,12 +28,15 @@ interface RoomSettingsModalProps {
   roomTitle: string;
   settings: RoomSettings;
   isOwner: boolean;
+  keyExtractable?: boolean;
   onClose: () => void;
   onSaveSettings: (patch: {
     roomTitle?: string;
     maxFileMb: number;
     allowFiles: boolean;
     allowJoins: boolean;
+    isPublic: boolean;
+    unlockPassword?: string;
     slowModeSeconds: number;
     maxMsgsPerWindow: number;
   }) => Promise<void>;
@@ -50,6 +53,7 @@ export function RoomSettingsModal({
   roomTitle,
   settings,
   isOwner,
+  keyExtractable = true,
   onClose,
   onSaveSettings,
   onRotatePassword,
@@ -62,6 +66,8 @@ export function RoomSettingsModal({
   const [maxFileMb, setMaxFileMb] = useState(settings.maxFileMb);
   const [allowFiles, setAllowFiles] = useState(settings.allowFiles);
   const [allowJoins, setAllowJoins] = useState(settings.allowJoins);
+  const [isPublic, setIsPublic] = useState(settings.isPublic);
+  const [unlockPassword, setUnlockPassword] = useState('');
   const [slowModeSeconds, setSlowModeSeconds] = useState(settings.slowModeSeconds);
   const [maxMsgsPerWindow, setMaxMsgsPerWindow] = useState(settings.maxMsgsPerWindow);
 
@@ -87,6 +93,8 @@ export function RoomSettingsModal({
     setMaxFileMb(settings.maxFileMb);
     setAllowFiles(settings.allowFiles);
     setAllowJoins(settings.allowJoins);
+    setIsPublic(settings.isPublic);
+    setUnlockPassword('');
     setSlowModeSeconds(settings.slowModeSeconds);
     setMaxMsgsPerWindow(settings.maxMsgsPerWindow);
     setNewPassword('');
@@ -119,6 +127,11 @@ export function RoomSettingsModal({
       setError('Group name cannot be empty.');
       return;
     }
+    const needsKeyUnlock = isPublic && !keyExtractable;
+    if (needsKeyUnlock && !unlockPassword) {
+      setError('Enter the current group password to enable public join requests from a memory-only session.');
+      return;
+    }
     setBusy(true);
     try {
       await onSaveSettings({
@@ -126,9 +139,12 @@ export function RoomSettingsModal({
         maxFileMb,
         allowFiles,
         allowJoins,
+        isPublic,
+        unlockPassword: needsKeyUnlock ? unlockPassword : undefined,
         slowModeSeconds,
         maxMsgsPerWindow,
       });
+      setUnlockPassword('');
       setSuccess('Settings saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save settings.');
@@ -384,7 +400,7 @@ export function RoomSettingsModal({
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-[#1e1e24]">
+              <div className="pt-2 border-t border-[#1e1e24] space-y-3">
                 <label className="flex items-center justify-between gap-4 cursor-pointer">
                   <div>
                     <p className="text-sm text-[#ededef]">Allow new join requests</p>
@@ -397,6 +413,43 @@ export function RoomSettingsModal({
                     className="w-4 h-4 accent-[#ededef]"
                   />
                 </label>
+
+                <label className="flex items-center justify-between gap-4 cursor-pointer pt-2 border-t border-[#1a1a20]">
+                  <div>
+                    <p className="text-sm text-[#ededef]">Public group (no password required)</p>
+                    <p className="text-xs text-[#6c6c76]">
+                      Anyone with the 10-digit ID can request to join using just a nickname and note. You still approve every request.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={isPublic}
+                    onChange={(e) => setIsPublic(e.target.checked)}
+                    className="w-4 h-4 accent-[#ededef] shrink-0"
+                  />
+                </label>
+
+                {isPublic && !keyExtractable && (
+                  <div className="space-y-1.5 rounded-md border border-[#3a3326] bg-[#181510] p-3">
+                    <label htmlFor="settings-unlock-pw" className="block text-xs text-[#d9c39b]">
+                      Confirm current group password to enable secure key delivery for public applicants
+                    </label>
+                    <input
+                      id="settings-unlock-pw"
+                      type="password"
+                      value={unlockPassword}
+                      onChange={(e) => setUnlockPassword(e.target.value)}
+                      placeholder="Current group password"
+                      className="w-full h-9 px-3 rounded-md bg-[#0c0c0e] border border-[#3a3326] text-xs text-[#ededef] focus:border-[#d2943a] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                {!isPublic && settings.isPublic && (
+                  <p className="text-xs text-[#9a9aa4]">
+                    Switching to private requires applicants to enter the password. If this group was created as public, set a custom password under <span className="text-[#ededef]">Security</span>.
+                  </p>
+                )}
               </div>
 
               <div className="flex justify-end pt-2">

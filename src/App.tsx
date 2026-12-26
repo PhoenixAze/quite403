@@ -4,6 +4,13 @@ import { EntryView } from './components/EntryView';
 import { WaitingRoomView } from './components/WaitingRoomView';
 import { ChatRoomView } from './components/ChatRoomView';
 import { RoomRail, type RoomRailItem } from './components/RoomRail';
+import { AppearanceModal } from './components/AppearanceModal';
+import {
+  applyAppearanceToDocument,
+  loadAppearance,
+  saveAppearance,
+  type AppearancePreferences,
+} from './lib/appearance';
 import { resolveAppServerConfig } from './lib/appConfig';
 import {
   clearSavedSession,
@@ -35,11 +42,18 @@ export default function App() {
   const [readmeAcknowledged, setReadmeAcknowledged] = useState(false);
   const [roomMeta, setRoomMeta] = useState<Record<string, RoomMeta>>({});
   const [exitBanner, setExitBanner] = useState<string | null>(null);
+  const [appearance, setAppearance] = useState<AppearancePreferences>(() => loadAppearance());
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
 
   const roomsRef = useRef<RestoredSession[]>(rooms);
   useEffect(() => {
     roomsRef.current = rooms;
   }, [rooms]);
+
+  useEffect(() => {
+    applyAppearanceToDocument(appearance);
+    saveAppearance(appearance);
+  }, [appearance]);
 
   useEffect(() => {
     let active = true;
@@ -126,35 +140,43 @@ export default function App() {
     []
   );
 
-  const handleApproved = useCallback((pending: PendingSession) => {
-    setExitBanner(null);
-    const session: ActiveSession = {
-      server: pending.server,
-      roomId: pending.room.id,
-      roomTitle: pending.roomTitle,
-      role: 'member',
-      isOwner: false,
-      nick: pending.nick,
-      sessionId: pending.sessionId,
-      memberToken: pending.memberToken,
-      fingerprint: pending.fingerprint,
-      key: pending.key,
-      salt: pending.room.salt,
-      passwordVersion: pending.room.settings?.passwordVersion ?? 1,
-      createdAt: pending.room.createdAt,
-      rememberSession: pending.rememberSession,
-    };
-    if (pending.rememberSession !== false) {
-      void saveActiveSession(session);
-    } else {
-      clearSavedSession(session.roomId);
-    }
-    setRooms((prev) =>
-      prev.map((item) =>
-        getRoomId(item) === pending.room.id ? { kind: 'chat', session } : item
-      )
-    );
-  }, []);
+  const handleApproved = useCallback(
+    (
+      pending: PendingSession,
+      unwrapped?: { key: CryptoKey; fingerprint?: string; roomTitle?: string }
+    ) => {
+      const resolvedKey = unwrapped?.key ?? pending.key;
+      if (!resolvedKey) return;
+      setExitBanner(null);
+      const session: ActiveSession = {
+        server: pending.server,
+        roomId: pending.room.id,
+        roomTitle: unwrapped?.roomTitle || pending.roomTitle,
+        role: 'member',
+        isOwner: false,
+        nick: pending.nick,
+        sessionId: pending.sessionId,
+        memberToken: pending.memberToken,
+        fingerprint: unwrapped?.fingerprint || pending.fingerprint,
+        key: resolvedKey,
+        salt: pending.room.salt,
+        passwordVersion: pending.room.settings?.passwordVersion ?? 1,
+        createdAt: pending.room.createdAt,
+        rememberSession: pending.rememberSession,
+      };
+      if (pending.rememberSession !== false) {
+        void saveActiveSession(session);
+      } else {
+        clearSavedSession(session.roomId);
+      }
+      setRooms((prev) =>
+        prev.map((item) =>
+          getRoomId(item) === pending.room.id ? { kind: 'chat', session } : item
+        )
+      );
+    },
+    []
+  );
 
   const handleSessionUpdated = useCallback((updated: ActiveSession) => {
     if (updated.rememberSession !== false) {
@@ -263,14 +285,14 @@ export default function App() {
 
   if (restoring) {
     return (
-      <div className="h-dvh w-full flex items-center justify-center bg-[#0c0c0e] text-sm text-[#9a9aa4]">
+      <div className="h-dvh w-full flex items-center justify-center bg-[var(--q-canvas)] text-sm text-[var(--q-ink-secondary)]">
         Restoring sessions...
       </div>
     );
   }
 
   return (
-    <div className="h-dvh w-full overflow-hidden bg-[#0c0c0e] text-[#ededef] flex flex-col lg:flex-row">
+    <div className="h-dvh w-full overflow-hidden bg-[var(--q-canvas)] text-[var(--q-ink)] flex flex-col lg:flex-row">
       {/* Multi-group rail visible whenever the user has at least 1 open group */}
       {rooms.length > 0 && (
         <RoomRail
@@ -279,6 +301,7 @@ export default function App() {
           showingEntry={showingEntry}
           onSelectRoom={handleSelectRoom}
           onAddRoom={() => setShowingEntry(true)}
+          onOpenAppearance={() => setAppearanceOpen(true)}
         />
       )}
 
@@ -320,6 +343,8 @@ export default function App() {
                 <ChatRoomView
                   session={entry.session}
                   isActiveTab={isVisible}
+                  appearance={appearance}
+                  onOpenAppearance={() => setAppearanceOpen(true)}
                   onSessionUpdated={handleSessionUpdated}
                   onRoomMetaUpdate={handleRoomMetaUpdate}
                   onExit={handleExitRoom}
@@ -337,6 +362,7 @@ export default function App() {
               hasOpenRooms={rooms.length > 0}
               existingRoomIds={existingRoomIds}
               onReadmeAcknowledged={() => setReadmeAcknowledged(true)}
+              onOpenAppearance={() => setAppearanceOpen(true)}
               onCancel={rooms.length > 0 ? () => setShowingEntry(false) : undefined}
               onOpenExistingRoom={(roomId) => handleSelectRoom(roomId)}
               onJoinedPending={handleJoinedPending}
@@ -345,6 +371,13 @@ export default function App() {
           </div>
         )}
       </div>
+
+      <AppearanceModal
+        open={appearanceOpen}
+        preferences={appearance}
+        onChange={setAppearance}
+        onClose={() => setAppearanceOpen(false)}
+      />
     </div>
   );
 }

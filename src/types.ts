@@ -10,6 +10,7 @@ export interface RoomSettings {
   maxFileMb: number; // 1..100 MB (disabled when allowFiles is false)
   allowFiles: boolean;
   allowJoins: boolean;
+  isPublic: boolean; // if true, users can request to join with just a nickname and optional note
   slowModeSeconds: number; // 0..60 seconds minimum gap between messages
   maxMsgsPerWindow: number; // max messages per 10 seconds per member (2..20)
   passwordVersion: number; // increments when admin rotates room password
@@ -19,6 +20,7 @@ export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
   maxFileMb: 10,
   allowFiles: true,
   allowJoins: true,
+  isPublic: false,
   slowModeSeconds: 1,
   maxMsgsPerWindow: 6,
   passwordVersion: 1,
@@ -29,6 +31,7 @@ export interface RoomLookupRecord {
   salt: string;
   createdAt: string;
   allowJoins?: boolean;
+  isPublic?: boolean;
   passwordVersion?: number;
 }
 
@@ -57,6 +60,12 @@ export interface JoinRequestRecord {
   roomId: string;
   sessionId: string;
   nick: string;
+  note?: string;
+  isPublicJoin?: boolean;
+  requesterPubkey?: string;
+  encryptedRoomKey?: string;
+  keyWrapIv?: string;
+  approverPubkey?: string;
   status: 'pending' | 'approved' | 'rejected';
   createdAt: string;
   expiresAt: string;
@@ -80,12 +89,27 @@ export interface DecryptedFileMeta {
   size: number;
 }
 
+export interface ReplyReference {
+  id: string;
+  senderNick: string;
+  preview: string;
+  messageType: 'text' | 'file';
+}
+
+export interface ReactionPayload {
+  targetId: string;
+  emoji: string;
+  action: 'add' | 'remove';
+}
+
 export interface DecryptedMessagePayload {
   text: string;
   senderNick: string;
   senderSessionId: string;
   sentAt: string;
   fileMeta?: DecryptedFileMeta;
+  replyTo?: ReplyReference;
+  reaction?: ReactionPayload;
 }
 
 export interface ChatMessageView {
@@ -96,6 +120,8 @@ export interface ChatMessageView {
   text: string;
   fileId: string | null;
   fileMeta?: DecryptedFileMeta;
+  replyTo?: ReplyReference;
+  reaction?: ReactionPayload;
   createdAt: string;
   expiresAt: string;
   decryptFailed?: boolean;
@@ -125,10 +151,13 @@ export interface PendingSession {
   roomTitle: string;
   requestId: string;
   nick: string;
+  note?: string;
+  isPublicJoin?: boolean;
+  requesterPrivateKeyJwk?: JsonWebKey;
   sessionId: string;
   memberToken: string;
   fingerprint: string;
   expiresAt?: string;
   rememberSession?: boolean;
-  key: CryptoKey;
+  key?: CryptoKey;
 }

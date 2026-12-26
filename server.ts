@@ -26,6 +26,7 @@ interface RelayRoomSettings {
   maxFileMb: number; // 1..100
   allowFiles: boolean;
   allowJoins: boolean;
+  isPublic: boolean;
   slowModeSeconds: number; // 0..60
   maxMsgsPerWindow: number; // 2..20 per 10s
   passwordVersion: number;
@@ -57,6 +58,12 @@ interface RelayJoinRequest {
   roomId: string;
   sessionId: string;
   nick: string;
+  note: string;
+  isPublicJoin: boolean;
+  requesterPubkey?: string;
+  encryptedRoomKey?: string;
+  keyWrapIv?: string;
+  approverPubkey?: string;
   tokenHash: string;
   status: 'pending' | 'approved' | 'rejected';
   createdAt: string;
@@ -117,10 +124,36 @@ function defaultRoomSettings(): RelayRoomSettings {
     maxFileMb: 10,
     allowFiles: true,
     allowJoins: true,
+    isPublic: false,
     slowModeSeconds: 1,
     maxMsgsPerWindow: 6,
     passwordVersion: 1,
   };
+}
+
+function sanitizeJoinNote(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 280);
+}
+
+function isValidEcPubkeyJson(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 1024) return false;
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>;
+    return (
+      parsed.kty === 'EC' &&
+      parsed.crv === 'P-256' &&
+      typeof parsed.x === 'string' &&
+      parsed.x.length > 0 &&
+      typeof parsed.y === 'string' &&
+      parsed.y.length > 0
+    );
+  } catch {
+    return false;
+  }
 }
 
 function sha256Hex(value: string): string {
@@ -461,6 +494,7 @@ async function startServer() {
         salt: room.salt,
         createdAt: room.createdAt,
         allowJoins: room.settings.allowJoins,
+        isPublic: room.settings.isPublic,
         passwordVersion: room.settings.passwordVersion,
       },
     });
@@ -478,6 +512,7 @@ async function startServer() {
       adminSessionId,
       adminNick,
       memberTokenHash,
+      isPublic,
     } = req.body ?? {};
 
     if (rooms.size >= MAX_ROOMS) {
@@ -516,7 +551,10 @@ async function startServer() {
       adminTokenHash,
       adminSessionId,
       createdAt: now,
-      settings: defaultRoomSettings(),
+      settings: {
+        ...defaultRoomSettings(),
+        isPublic: isPublic === true,
+      },
     };
 
     rooms.set(id, room);
@@ -541,13 +579,13 @@ async function startServer() {
   // Submit a join request with brute-force lockout + unique nick enforcement + join-lock check
   app.post('/api/relay/rooms/:roomId/join-requests', rateLimit('join-req', 20, 60_000), (req, res) => {
     const { roomId } = req.params;
-    const { sessionId, nick, tokenHash, passwordVerifier } = req.body ?? {};
+    const { sessionId, nick, tokenHash, passwordVerifier, note, requesterPubkey } = req.body ?? {};
     const room = rooms.get(roomId);
     if (!room) {
       res.status(404).json({ error: 'Group not found.' });
       return;
     }
-    if (!isValidSessionId(sessionId) || !isValidNick(nick) || !isSha256Hex(tokenHash) || !isSha256Hex(passwordVerifier)) {
+    if (!isValidSessionId(sessionId) || !isValidNick(nick) || !isSha256Hex(tokenHash)) {
       res.status(400).json({ error: 'Invalid request data.' });
       return;
     }
@@ -560,78 +598,103 @@ async function startServer() {
       return;
     }
 
+    const hasVerifier = typeof passwordVerifier === 'string' && passwordVerifier.length > 0;
+    const isPublicJoin = !hasVerifier;
+    const cleanedNote = sanitizeJoinNote(note);
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const clientKey = `${roomId}:ip:${sha256Hex(ip).slice(0, 24)}`;
     const globalKey = `${roomId}:__room_global__`;
     const now = Date.now();
 
-    const clientEntry = joinAttempts.get(clientKey);
-    if (clientEntry?.lockedUntil && clientEntry.lockedUntil > now) {
-      res.status(429).json({
-        error: 'Too many wrong password attempts. Joining this group is temporarily locked.',
-        code: 'locked_out',
-        remainingAttempts: 0,
-        lockedUntil: new Date(clientEntry.lockedUntil).toISOString(),
-      });
-      return;
-    }
+    if (isPublicJoin) {
+      if (!room.settings.isPublic) {
+        res.status(403).json({
+          error: 'This group requires a password to join.',
+          code: 'password_required',
+        });
+        return;
+      }
+      if (!isValidEcPubkeyJson(requesterPubkey)) {
+        res.status(400).json({
+          error: 'A valid public key is required to request entry to a public group.',
+          code: 'invalid_input',
+        });
+        return;
+      }
+    } else {
+      if (!isSha256Hex(passwordVerifier)) {
+        res.status(400).json({ error: 'Invalid request data.', code: 'invalid_input' });
+        return;
+      }
 
-    const globalEntry = joinAttempts.get(globalKey);
-    if (globalEntry?.lockedUntil && globalEntry.lockedUntil > now) {
-      res.status(429).json({
-        error: 'Too many failed attempts recorded. This group is temporarily in protection mode.',
-        code: 'locked_out',
-        remainingAttempts: 0,
-        lockedUntil: new Date(globalEntry.lockedUntil).toISOString(),
-      });
-      return;
-    }
-
-    if (!timingSafeHexEqual(room.passwordVerifier, passwordVerifier)) {
-      const prevClient = clientEntry?.lockedUntil && clientEntry.lockedUntil <= now ? 0 : (clientEntry?.failedCount ?? 0);
-      const prevGlobal = globalEntry?.lockedUntil && globalEntry.lockedUntil <= now ? 0 : (globalEntry?.failedCount ?? 0);
-      const nextClient = prevClient + 1;
-      const nextGlobal = prevGlobal + 1;
-      const lockUntilMs =
-        nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS || nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS
-          ? now + PASSWORD_LOCKOUT_MS
-          : null;
-
-      joinAttempts.set(clientKey, {
-        failedCount: nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS ? 0 : nextClient,
-        lockedUntil: nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS ? now + PASSWORD_LOCKOUT_MS : null,
-        updatedAt: now,
-      });
-      joinAttempts.set(globalKey, {
-        failedCount: nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS ? 0 : nextGlobal,
-        lockedUntil: nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS ? now + PASSWORD_LOCKOUT_MS : null,
-        updatedAt: now,
-      });
-
-      if (lockUntilMs) {
-        const isClientLock = nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS;
+      const clientEntry = joinAttempts.get(clientKey);
+      if (clientEntry?.lockedUntil && clientEntry.lockedUntil > now) {
         res.status(429).json({
-          error: isClientLock
-            ? '5 consecutive wrong password attempts. Joining this group is locked for 15 minutes.'
-            : 'Too many failed attempts recorded. This group is locked for 15 minutes.',
+          error: 'Too many wrong password attempts. Joining this group is temporarily locked.',
           code: 'locked_out',
           remainingAttempts: 0,
-          lockedUntil: new Date(lockUntilMs).toISOString(),
+          lockedUntil: new Date(clientEntry.lockedUntil).toISOString(),
         });
         return;
       }
 
-      const remainingAttempts = Math.max(0, MAX_FAILED_PASSWORD_ATTEMPTS - nextClient);
-      res.status(403).json({
-        error: `Incorrect group password. Remaining attempts: ${remainingAttempts}`,
-        code: 'wrong_password',
-        remainingAttempts,
-      });
-      return;
-    }
+      const globalEntry = joinAttempts.get(globalKey);
+      if (globalEntry?.lockedUntil && globalEntry.lockedUntil > now) {
+        res.status(429).json({
+          error: 'Too many failed attempts recorded. This group is temporarily in protection mode.',
+          code: 'locked_out',
+          remainingAttempts: 0,
+          lockedUntil: new Date(globalEntry.lockedUntil).toISOString(),
+        });
+        return;
+      }
 
-    // Valid password: reset this caller's failed attempt counter
-    joinAttempts.delete(clientKey);
+      if (!timingSafeHexEqual(room.passwordVerifier, passwordVerifier)) {
+        const prevClient = clientEntry?.lockedUntil && clientEntry.lockedUntil <= now ? 0 : (clientEntry?.failedCount ?? 0);
+        const prevGlobal = globalEntry?.lockedUntil && globalEntry.lockedUntil <= now ? 0 : (globalEntry?.failedCount ?? 0);
+        const nextClient = prevClient + 1;
+        const nextGlobal = prevGlobal + 1;
+        const lockUntilMs =
+          nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS || nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS
+            ? now + PASSWORD_LOCKOUT_MS
+            : null;
+
+        joinAttempts.set(clientKey, {
+          failedCount: nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS ? 0 : nextClient,
+          lockedUntil: nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS ? now + PASSWORD_LOCKOUT_MS : null,
+          updatedAt: now,
+        });
+        joinAttempts.set(globalKey, {
+          failedCount: nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS ? 0 : nextGlobal,
+          lockedUntil: nextGlobal >= MAX_GLOBAL_FAILED_ATTEMPTS ? now + PASSWORD_LOCKOUT_MS : null,
+          updatedAt: now,
+        });
+
+        if (lockUntilMs) {
+          const isClientLock = nextClient >= MAX_FAILED_PASSWORD_ATTEMPTS;
+          res.status(429).json({
+            error: isClientLock
+              ? '5 consecutive wrong password attempts. Joining this group is locked for 15 minutes.'
+              : 'Too many failed attempts recorded. This group is locked for 15 minutes.',
+            code: 'locked_out',
+            remainingAttempts: 0,
+            lockedUntil: new Date(lockUntilMs).toISOString(),
+          });
+          return;
+        }
+
+        const remainingAttempts = Math.max(0, MAX_FAILED_PASSWORD_ATTEMPTS - nextClient);
+        res.status(403).json({
+          error: `Incorrect group password. Remaining attempts: ${remainingAttempts}`,
+          code: 'wrong_password',
+          remainingAttempts,
+        });
+        return;
+      }
+
+      // Valid password: reset this caller's failed attempt counter
+      joinAttempts.delete(clientKey);
+    }
 
     const cleanedNick = normalizeNick(nick);
     if (isNickTaken(roomId, cleanedNick, sessionId)) {
@@ -663,6 +726,9 @@ async function startServer() {
       roomId,
       sessionId,
       nick: cleanedNick,
+      note: cleanedNote,
+      isPublicJoin,
+      requesterPubkey: isPublicJoin ? String(requesterPubkey) : undefined,
       tokenHash,
       status: 'pending',
       createdAt: new Date(now).toISOString(),
@@ -675,13 +741,26 @@ async function startServer() {
       roomId: request.roomId,
       sessionId: request.sessionId,
       nick: request.nick,
+      note: request.note,
+      isPublicJoin: request.isPublicJoin,
+      requesterPubkey: request.requesterPubkey,
       status: request.status,
       createdAt: request.createdAt,
       expiresAt: request.expiresAt,
     };
     broadcastRoom(roomId, 'join_request:created', publicReq);
     res.status(201).json({
-      request: publicReq,
+      request: {
+        id: request.id,
+        roomId: request.roomId,
+        sessionId: request.sessionId,
+        nick: request.nick,
+        note: request.note,
+        isPublicJoin: request.isPublicJoin,
+        status: request.status,
+        createdAt: request.createdAt,
+        expiresAt: request.expiresAt,
+      },
       room: mapPublicRoom(room, false),
     });
   });
@@ -710,6 +789,11 @@ async function startServer() {
         roomId: request.roomId,
         sessionId: request.sessionId,
         nick: request.nick,
+        note: request.note,
+        isPublicJoin: request.isPublicJoin,
+        encryptedRoomKey: request.encryptedRoomKey,
+        keyWrapIv: request.keyWrapIv,
+        approverPubkey: request.approverPubkey,
         status: request.status,
         createdAt: request.createdAt,
         expiresAt: request.expiresAt,
@@ -802,6 +886,7 @@ async function startServer() {
       maxFileMb,
       allowFiles,
       allowJoins,
+      isPublic,
       slowModeSeconds,
       maxMsgsPerWindow,
       titleCiphertext,
@@ -816,6 +901,9 @@ async function startServer() {
     }
     if (typeof allowJoins === 'boolean') {
       room.settings.allowJoins = allowJoins;
+    }
+    if (typeof isPublic === 'boolean') {
+      room.settings.isPublic = isPublic;
     }
     if (typeof slowModeSeconds === 'number' && Number.isFinite(slowModeSeconds)) {
       room.settings.slowModeSeconds = Math.max(0, Math.min(60, Math.round(slowModeSeconds)));
@@ -945,6 +1033,9 @@ async function startServer() {
             roomId: r.roomId,
             sessionId: r.sessionId,
             nick: r.nick,
+            note: r.note,
+            isPublicJoin: r.isPublicJoin,
+            requesterPubkey: r.requesterPubkey,
             status: r.status,
             createdAt: r.createdAt,
             expiresAt: r.expiresAt,
@@ -956,7 +1047,7 @@ async function startServer() {
   // Admin: approve or reject join request
   app.post('/api/relay/rooms/:roomId/join-requests/:requestId/decision', (req, res) => {
     const { roomId, requestId } = req.params;
-    const { decision } = req.body ?? {};
+    const { decision, encryptedRoomKey, keyWrapIv, approverPubkey } = req.body ?? {};
     const room = rooms.get(roomId);
     if (!room || !verifyAdmin(roomId, getBearerToken(req))) {
       res.status(403).json({ error: 'Only group admins can make this decision.' });
@@ -974,6 +1065,16 @@ async function startServer() {
     }
 
     if (decision === 'approved') {
+      if (request.isPublicJoin) {
+        if (
+          !isNonEmptyString(encryptedRoomKey, 4096) ||
+          !isNonEmptyString(keyWrapIv, 256) ||
+          !isValidEcPubkeyJson(approverPubkey)
+        ) {
+          res.status(400).json({ error: 'Encrypted room key envelope is required to approve a public join request.' });
+          return;
+        }
+      }
       const roomMembers = members.get(roomId) ?? new Map<string, RelayMember>();
       members.set(roomId, roomMembers);
       if (roomMembers.size >= MAX_MEMBERS_PER_ROOM && !roomMembers.has(request.sessionId)) {
@@ -992,6 +1093,11 @@ async function startServer() {
           res.status(409).json({ error: `Nickname "${request.nick}" is already taken by an active member.` });
           return;
         }
+      }
+      if (request.isPublicJoin) {
+        request.encryptedRoomKey = encryptedRoomKey;
+        request.keyWrapIv = keyWrapIv;
+        request.approverPubkey = approverPubkey;
       }
       request.status = 'approved';
       const member: RelayMember = {

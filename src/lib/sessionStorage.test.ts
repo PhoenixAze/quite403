@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decryptText, deriveRoomCrypto, encryptText, randomSaltBase64 } from './crypto';
+import {
+  decryptText,
+  deriveRoomCrypto,
+  encryptText,
+  generateJoinKeyPair,
+  randomSaltBase64,
+} from './crypto';
 import {
   clearSavedSession,
   restoreSavedSession,
@@ -228,3 +234,52 @@ test('clearSavedSession prevents an in-flight saveActiveSession from resurrectin
 
   assert.equal(await restoreSavedSession(server), null);
 });
+
+test('savePendingSession and restoreSavedSession support public join requests with note and ephemeral key', async () => {
+  installMemoryLocalStorage();
+  const keyPair = await generateJoinKeyPair();
+  const salt = randomSaltBase64();
+
+  const pending: PendingSession = {
+    server,
+    room: {
+      id: '7777777777',
+      titleCiphertext: 'ct',
+      titleIv: 'iv',
+      salt,
+      passwordVerifier: 'verifier-placeholder',
+      createdAt: '2026-12-22T12:00:00.000Z',
+      settings: {
+        maxFileMb: 10,
+        allowFiles: true,
+        allowJoins: true,
+        isPublic: true,
+        slowModeSeconds: 1,
+        maxMsgsPerWindow: 6,
+        passwordVersion: 1,
+      },
+    },
+    roomTitle: 'Public Group 7777777777',
+    requestId: 'req-public-1',
+    nick: 'visitor',
+    note: 'Hi, I am from the design team',
+    isPublicJoin: true,
+    requesterPrivateKeyJwk: keyPair.privateKeyJwk,
+    sessionId: 'ses_visitor_777',
+    memberToken: 'member-token-7777777777',
+    fingerprint: 'Pending',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+
+  await savePendingSession(pending);
+  const restored = await restoreSavedSession(server);
+  assert.ok(restored);
+  assert.equal(restored.kind, 'waiting');
+  if (restored.kind === 'waiting') {
+    assert.equal(restored.pending.isPublicJoin, true);
+    assert.equal(restored.pending.key, undefined);
+    assert.equal(restored.pending.note, 'Hi, I am from the design team');
+    assert.deepEqual(restored.pending.requesterPrivateKeyJwk, keyPair.privateKeyJwk);
+  }
+});
+
