@@ -4,12 +4,17 @@ import {
   Clock,
   Copy,
   Download,
+  Eye,
   FileText,
+  Film,
+  Image as ImageIcon,
   KeyRound,
+  Loader2,
   Lock,
   LogOut,
+  Maximize2,
   Menu,
-  Palette,
+  Music,
   Paperclip,
   Reply,
   Send,
@@ -69,6 +74,7 @@ import {
   encryptBytes,
   encryptText,
   randomSaltBase64,
+  serializePublicKeyEnvelope,
   wrapRoomKeyForRequester,
 } from '../lib/crypto';
 import {
@@ -86,6 +92,8 @@ import {
 } from '../lib/validation';
 import { RoomSettingsModal } from './RoomSettingsModal';
 import { ReactionPicker } from './ReactionPicker';
+import { MediaViewerModal, type MediaViewerItem } from './MediaViewerModal';
+import { getMediaKind, isAutoPreviewable, isViewableInModal } from '../lib/media';
 import {
   DEFAULT_APPEARANCE,
   getFontById,
@@ -122,6 +130,7 @@ function areSettingsEqual(a: RoomSettings, b: RoomSettings): boolean {
     a.allowFiles === b.allowFiles &&
     a.allowJoins === b.allowJoins &&
     a.isPublic === b.isPublic &&
+    (a.requireApproval !== false) === (b.requireApproval !== false) &&
     a.slowModeSeconds === b.slowModeSeconds &&
     a.maxMsgsPerWindow === b.maxMsgsPerWindow &&
     a.passwordVersion === b.passwordVersion
@@ -149,21 +158,28 @@ interface ChatMessageItemProps {
   expiring: boolean;
   remainingTtl: string;
   previewUrl?: string;
+  isLoadingPreview: boolean;
   isDownloading: boolean;
   isHighlighted: boolean;
   reactions: AggregatedReaction[];
   reactionPickerOpen: boolean;
   mobileActionsOpen: boolean;
+  isFirstMessage: boolean;
+  animateIn: boolean;
   appearance: AppearancePreferences;
   onToggleMobileActions: (msgId: string) => void;
   onDelete: (msgId: string) => void;
   onDownload: (msg: ChatMessageView) => void;
+  onPreviewMedia: (msg: ChatMessageView) => void;
+  onOpenViewer: (msgId: string) => void;
   onReply: (msg: ChatMessageView) => void;
   onToggleReactionPicker: (msgId: string) => void;
   onCloseReactionPicker: () => void;
   onToggleReaction: (msgId: string, emoji: string) => void;
   onJumpToMessage: (targetId: string) => void;
 }
+
+const EMPTY_REACTIONS: AggregatedReaction[] = [];
 
 const ChatMessageItem = React.memo(function ChatMessageItem({
   msg,
@@ -174,15 +190,20 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
   expiring,
   remainingTtl,
   previewUrl,
+  isLoadingPreview,
   isDownloading,
   isHighlighted,
   reactions,
   reactionPickerOpen,
   mobileActionsOpen,
+  isFirstMessage,
+  animateIn,
   appearance,
   onToggleMobileActions,
   onDelete,
   onDownload,
+  onPreviewMedia,
+  onOpenViewer,
   onReply,
   onToggleReactionPicker,
   onCloseReactionPicker,
@@ -217,26 +238,25 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
     ? `${radiusOpt.radius} ${radiusOpt.radius} ${radiusOpt.tail} ${radiusOpt.radius}`
     : `${radiusOpt.radius} ${radiusOpt.radius} ${radiusOpt.radius} ${radiusOpt.tail}`;
 
+  const isPending = msg.id.startsWith('tmp-');
+
   const actionButtons = (
     <div
-      className={`relative mb-1 hidden sm:flex items-center gap-0.5 shrink-0 transition-opacity ${
+      className={`q-glass-control relative mb-1 hidden sm:flex items-center gap-0.5 rounded-xl border p-0.5 shrink-0 transition-opacity ${
         reactionPickerOpen
           ? 'opacity-100'
           : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
       }`}
     >
-      {reactionPickerOpen && (
-        <ReactionPicker
-          align={isOwn ? 'right' : 'left'}
-          onPick={(emoji) => onToggleReaction(msg.id, emoji)}
-          onClose={onCloseReactionPicker}
-        />
-      )}
-      {!msg.decryptFailed && (
+      {!msg.decryptFailed && !isPending && (
         <>
           <button
             type="button"
-            onClick={() => onToggleReactionPicker(msg.id)}
+            data-reaction-trigger="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleReactionPicker(msg.id);
+            }}
             aria-label="Add reaction"
             title="React with emoji"
             className="p-1 rounded-md text-[var(--q-ink-muted)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors"
@@ -254,7 +274,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
           </button>
         </>
       )}
-      {canDelete && (
+      {canDelete && !isPending && (
         <button
           type="button"
           onClick={() => onDelete(msg.id)}
@@ -272,9 +292,9 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
     <article
       id={`msg-${msg.id}`}
       data-testid="chat-message"
-      className={`group flex items-end gap-2 ${
+      className={`${reactionPickerOpen ? 'q-msg-row-open' : 'q-msg-row'} group flex items-end gap-2 ${
         isOwn ? 'justify-end' : 'justify-start'
-      } ${spacingClass}`}
+      } ${animateIn ? (isOwn ? 'q-msg-in-self' : 'q-msg-in-other') : ''} ${spacingClass}`}
     >
       {/* Others' avatar column */}
       {!isOwn && appearance.showAvatars && (
@@ -282,7 +302,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
           {!sameSenderAsPrev && (
             <span
               aria-hidden="true"
-              className="w-7 h-7 rounded-full bg-[var(--q-elevated)] border border-[var(--q-border)] text-[10px] font-semibold text-[var(--q-ink-secondary)] flex items-center justify-center"
+              className="q-glass-control w-7 h-7 rounded-full border text-[10px] font-semibold text-[var(--q-ink-secondary)] flex items-center justify-center"
             >
               {getNickInitials(msg.senderNick)}
             </span>
@@ -294,10 +314,19 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
       {isOwn && actionButtons}
 
       <div
-        className={`flex flex-col min-w-0 max-w-[88%] sm:max-w-[min(78%,680px)] ${
+        className={`relative flex flex-col min-w-0 max-w-[88%] sm:max-w-[min(78%,680px)] ${
           isOwn ? 'items-end' : 'items-start'
         }`}
       >
+        {/* Single ReactionPicker mount point (fixes double-mount pointerdown close bug!) */}
+        {reactionPickerOpen && !isPending && (
+          <ReactionPicker
+            align={isOwn ? 'right' : 'left'}
+            openDown={isFirstMessage}
+            onPick={(emoji) => onToggleReaction(msg.id, emoji)}
+            onClose={onCloseReactionPicker}
+          />
+        )}
         {!sameSenderAsPrev && !isOwn && (
           <div className="flex items-center gap-1.5 px-1 pb-1 text-xs">
             <span className="font-semibold text-[var(--q-ink-secondary)] truncate">
@@ -320,8 +349,8 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
             isHighlighted ? 'q-reply-flash' : ''
           } ${
             isOwn
-              ? 'bg-[var(--q-self-bg)] text-[var(--q-self-text)] border-[var(--q-self-border)]'
-              : 'bg-[var(--q-other-bg)] text-[var(--q-other-text)] border-[var(--q-other-border)]'
+              ? 'q-glass-bubble-self text-[var(--q-self-text)]'
+              : 'q-glass-bubble-other text-[var(--q-other-text)]'
           }`}
           style={{
             borderRadius: borderRadiusStyle,
@@ -334,10 +363,10 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
               type="button"
               onClick={() => onJumpToMessage(msg.replyTo!.id)}
               title="Jump to replied message"
-              className={`w-full text-left pl-2.5 pr-2 py-1.5 rounded-md border-l-2 transition-opacity hover:opacity-100 opacity-85 ${
+              className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-opacity hover:opacity-100 opacity-85 ${
                 isOwn
-                  ? 'border-current/45 bg-black/10'
-                  : 'border-[var(--q-accent)]/60 bg-[var(--q-canvas)]/60'
+                  ? 'bg-black/10'
+                  : 'bg-[var(--q-canvas)]/45 border border-[var(--q-border)]/70'
               }`}
             >
               <span className="flex items-center gap-1 text-[11px] font-semibold leading-tight truncate">
@@ -365,75 +394,241 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
               {msg.text}
             </p>
           ) : (
-            <div className="space-y-2.5">
-              <div
-                className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-4 rounded-xl px-3 py-2 border ${
-                  isOwn
-                    ? 'bg-black/12 border-current/20'
-                    : 'bg-[var(--q-canvas)] border-[var(--q-border)]'
-                }`}
-              >
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <FileText
-                    className="w-4 h-4 shrink-0 opacity-75"
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold truncate">
-                      {msg.fileMeta?.name ?? msg.text}
-                    </p>
-                    <p className="text-[11px] font-mono tabular-nums opacity-70">
-                      Encrypted file
-                      {msg.fileMeta ? ` · ${formatBytes(msg.fileMeta.size)}` : ''}
-                    </p>
+            (() => {
+              const fileName = msg.fileMeta?.name ?? msg.text;
+              const mimeType = msg.fileMeta?.mimeType;
+              const fileSize = msg.fileMeta?.size;
+              const mediaKind = getMediaKind(mimeType, fileName);
+              const canView = isViewableInModal(mediaKind);
+
+              if (previewUrl && mediaKind === 'image') {
+                return (
+                  <div className="space-y-1.5 min-w-[160px]">
+                    <button
+                      type="button"
+                      onClick={() => onOpenViewer(msg.id)}
+                      aria-label={`View image ${fileName}`}
+                      className="group/media relative block overflow-hidden rounded-xl border border-black/15 focus-visible:outline-2 focus-visible:outline-[var(--q-accent)]"
+                    >
+                      <img
+                        src={previewUrl}
+                        alt={fileName}
+                        loading="lazy"
+                        className="max-h-72 w-auto max-w-full object-cover rounded-xl transition-transform duration-200 ease-out group-hover/media:scale-[1.015]"
+                      />
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute top-2 right-2 h-7 w-7 rounded-lg bg-black/55 text-white flex items-center justify-center opacity-0 group-hover/media:opacity-100 transition-opacity"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      </span>
+                    </button>
+                    <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] opacity-80">
+                      <span className="truncate max-w-[200px]">
+                        {fileName}
+                        {typeof fileSize === 'number' ? ` · ${formatBytes(fileSize)}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isDownloading}
+                        onClick={() => onDownload(msg)}
+                        aria-label={`Download ${fileName}`}
+                        title="Download"
+                        className="p-1 rounded-md hover:bg-black/15 transition-colors shrink-0 disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  disabled={isDownloading}
-                  onClick={() => onDownload(msg)}
-                  className={`h-8 sm:h-7 px-3 sm:px-2.5 inline-flex items-center gap-1 rounded-md text-xs font-medium transition-colors shrink-0 whitespace-nowrap ${
+                );
+              }
+
+              if (previewUrl && mediaKind === 'video') {
+                return (
+                  <div className="space-y-1.5 w-[min(340px,72vw)]">
+                    <div className="relative overflow-hidden rounded-xl border border-black/20 bg-black">
+                      <video
+                        src={previewUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        className="max-h-72 w-full rounded-xl bg-black"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] opacity-80">
+                      <span className="truncate">
+                        {fileName}
+                        {typeof fileSize === 'number' ? ` · ${formatBytes(fileSize)}` : ''}
+                      </span>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onOpenViewer(msg.id)}
+                          aria-label={`Open video ${fileName} in viewer`}
+                          title="Open in viewer"
+                          className="p-1 rounded-md hover:bg-black/15 transition-colors"
+                        >
+                          <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isDownloading}
+                          onClick={() => onDownload(msg)}
+                          aria-label={`Download ${fileName}`}
+                          title="Download"
+                          className="p-1 rounded-md hover:bg-black/15 transition-colors disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (previewUrl && mediaKind === 'audio') {
+                return (
+                  <div className="space-y-2 w-[min(300px,72vw)]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Music className="w-4 h-4 shrink-0 opacity-75" aria-hidden="true" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold truncate">{fileName}</p>
+                          <p className="text-[11px] font-mono tabular-nums opacity-70">
+                            Audio{typeof fileSize === 'number' ? ` · ${formatBytes(fileSize)}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isDownloading}
+                        onClick={() => onDownload(msg)}
+                        aria-label={`Download ${fileName}`}
+                        title="Download"
+                        className="p-1.5 rounded-md hover:bg-black/15 transition-colors shrink-0 disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <audio src={previewUrl} controls preload="metadata" className="w-full h-9" />
+                  </div>
+                );
+              }
+
+              const IconComp =
+                mediaKind === 'image'
+                  ? ImageIcon
+                  : mediaKind === 'video'
+                    ? Film
+                    : mediaKind === 'audio'
+                      ? Music
+                      : FileText;
+
+              const typeLabel =
+                mediaKind === 'image'
+                  ? 'Photo'
+                  : mediaKind === 'video'
+                    ? 'Video'
+                    : mediaKind === 'audio'
+                      ? 'Audio'
+                      : mediaKind === 'pdf'
+                        ? 'PDF document'
+                        : 'Encrypted file';
+
+              return (
+                <div
+                  className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-3 rounded-xl px-3 py-2 border ${
                     isOwn
-                      ? 'bg-[var(--q-canvas)] text-[var(--q-ink)] hover:opacity-90'
-                      : 'border border-[var(--q-border-strong)] bg-[var(--q-elevated)] text-[var(--q-ink)] hover:opacity-90'
+                      ? 'bg-black/12 border-current/20'
+                      : 'bg-[var(--q-canvas)]/70 border-[var(--q-border)]'
                   }`}
                 >
-                  <Download className="w-3 h-3" aria-hidden="true" />
-                  {isDownloading ? 'Decrypting...' : 'Download'}
-                </button>
-              </div>
-              {previewUrl && (
-                <img
-                  src={previewUrl}
-                  alt={msg.fileMeta?.name ?? 'Decrypted image'}
-                  className="max-h-60 sm:max-h-72 max-w-full rounded-xl border border-[var(--q-border)] object-contain"
-                />
-              )}
-            </div>
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    {isLoadingPreview ? (
+                      <Loader2 className="w-4 h-4 shrink-0 animate-spin opacity-75" aria-hidden="true" />
+                    ) : (
+                      <IconComp className="w-4 h-4 shrink-0 opacity-75" aria-hidden="true" />
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold truncate">{fileName}</p>
+                      <p className="text-[11px] font-mono tabular-nums opacity-70">
+                        {isLoadingPreview ? 'Loading preview...' : typeLabel}
+                        {typeof fileSize === 'number' ? ` · ${formatBytes(fileSize)}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {canView && (
+                      <button
+                        type="button"
+                        disabled={isLoadingPreview || isDownloading}
+                        onClick={() => (previewUrl ? onOpenViewer(msg.id) : onPreviewMedia(msg))}
+                        className={`h-8 sm:h-7 px-2.5 inline-flex items-center gap-1 rounded-md text-xs font-medium transition-colors shrink-0 whitespace-nowrap disabled:opacity-50 ${
+                          isOwn
+                            ? 'bg-[var(--q-canvas)] text-[var(--q-ink)] hover:opacity-90'
+                            : 'border border-[var(--q-border-strong)] bg-[var(--q-elevated)] text-[var(--q-ink)] hover:opacity-90'
+                        }`}
+                      >
+                        <Eye className="w-3 h-3" aria-hidden="true" />
+                        {isLoadingPreview ? 'Loading...' : 'View'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isDownloading}
+                      onClick={() => onDownload(msg)}
+                      aria-label={`Download ${fileName}`}
+                      title="Download"
+                      className={`h-8 sm:h-7 px-2.5 inline-flex items-center gap-1 rounded-md text-xs font-medium transition-colors shrink-0 whitespace-nowrap disabled:opacity-50 ${
+                        canView
+                          ? isOwn
+                            ? 'bg-black/15 hover:bg-black/25'
+                            : 'border border-[var(--q-border)] hover:border-[var(--q-border-strong)]'
+                          : isOwn
+                            ? 'bg-[var(--q-canvas)] text-[var(--q-ink)] hover:opacity-90'
+                            : 'border border-[var(--q-border-strong)] bg-[var(--q-elevated)] text-[var(--q-ink)] hover:opacity-90'
+                      }`}
+                    >
+                      <Download className="w-3 h-3" aria-hidden="true" />
+                      {!canView && <span>{isDownloading ? 'Decrypting...' : 'Download'}</span>}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()
           )}
 
           <div
             className="flex items-center justify-end gap-1.5 text-[10px] font-mono tabular-nums leading-none"
             style={{ color: isOwn ? 'var(--q-self-muted)' : 'var(--q-ink-muted)' }}
           >
-            <time>{formatClockTime(msg.createdAt)}</time>
-            {appearance.showTtl && (
+            {isPending ? (
+              <span className="inline-flex items-center gap-1 opacity-75" title="Sending...">
+                <Clock className="w-2.5 h-2.5" aria-hidden="true" />
+                <span>Sending</span>
+              </span>
+            ) : (
               <>
-                <span aria-hidden="true">·</span>
-                <span
-                  className={
-                    expiring
-                      ? isOwn
-                        ? appearance.paletteId === 'obsidian'
-                          ? 'font-semibold text-[#92580e]'
-                          : 'font-semibold text-[#e6b364]'
-                        : 'text-[#d2943a]'
-                      : ''
-                  }
-                  title="Time remaining until 24-hour auto-deletion"
-                >
-                  {remainingTtl}
-                </span>
+                <time>{formatClockTime(msg.createdAt)}</time>
+                {appearance.showTtl && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        expiring
+                          ? isOwn
+                            ? appearance.paletteId === 'obsidian'
+                              ? 'font-semibold text-[#92580e]'
+                              : 'font-semibold text-[#e6b364]'
+                            : 'text-[#d2943a]'
+                          : ''
+                      }
+                      title="Time remaining until 24-hour auto-deletion"
+                    >
+                      {remainingTtl}
+                    </span>
+                  </>
+                )}
               </>
             )}
           </div>
@@ -453,10 +648,10 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
                 onClick={() => onToggleReaction(msg.id, r.emoji)}
                 title={`${r.reactors.join(', ')}${r.reactedByMe ? ' (click to remove)' : ' (click to react)'}`}
                 aria-pressed={r.reactedByMe}
-                className={`inline-flex items-center gap-1 h-6 px-2 rounded-full border text-xs transition-colors ${
+                className={`q-reaction-pop inline-flex items-center gap-1 h-6 px-2 rounded-full border text-xs transition-colors ${
                   r.reactedByMe
                     ? 'border-[var(--q-accent)]/60 bg-[var(--q-elevated)] text-[var(--q-ink)]'
-                    : 'border-[var(--q-border)] bg-[var(--q-surface)] text-[var(--q-ink-secondary)] hover:border-[var(--q-border-strong)] hover:text-[var(--q-ink)]'
+                    : 'q-glass-control text-[var(--q-ink-secondary)] hover:border-[var(--q-border-strong)] hover:text-[var(--q-ink)]'
                 }`}
               >
                 <span className="font-emoji text-[13px] leading-none">{r.emoji}</span>
@@ -466,25 +661,22 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
           </div>
         )}
         {/* Mobile tap-to-open action strip (no horizontal squeeze on phones) */}
-        {(mobileActionsOpen || reactionPickerOpen) && (!msg.decryptFailed || canDelete) && (
+        {(mobileActionsOpen || reactionPickerOpen) && !isPending && (!msg.decryptFailed || canDelete) && (
           <div
             className={`sm:hidden mt-1.5 flex items-center gap-1.5 ${
               isOwn ? 'justify-end' : 'justify-start'
             }`}
           >
-            {reactionPickerOpen && (
-              <ReactionPicker
-                align={isOwn ? 'right' : 'left'}
-                onPick={(emoji) => onToggleReaction(msg.id, emoji)}
-                onClose={onCloseReactionPicker}
-              />
-            )}
             {!msg.decryptFailed && (
               <>
                 <button
                   type="button"
-                  onClick={() => onToggleReactionPicker(msg.id)}
-                  className="h-8 px-2.5 inline-flex items-center gap-1 rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)] text-xs text-[var(--q-ink-secondary)] active:bg-[var(--q-elevated)]"
+                  data-reaction-trigger="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleReactionPicker(msg.id);
+                  }}
+                  className="q-glass-control h-8 px-2.5 inline-flex items-center gap-1 rounded-lg border text-xs text-[var(--q-ink-secondary)] active:bg-[var(--q-elevated)]"
                 >
                   <SmilePlus className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>React</span>
@@ -492,7 +684,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
                 <button
                   type="button"
                   onClick={() => onReply(msg)}
-                  className="h-8 px-2.5 inline-flex items-center gap-1 rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)] text-xs text-[var(--q-ink-secondary)] active:bg-[var(--q-elevated)]"
+                  className="q-glass-control h-8 px-2.5 inline-flex items-center gap-1 rounded-lg border text-xs text-[var(--q-ink-secondary)] active:bg-[var(--q-elevated)]"
                 >
                   <Reply className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Reply</span>
@@ -544,10 +736,11 @@ export function ChatRoomView({
 
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
+  const [loadingPreviewIds, setLoadingPreviewIds] = useState<Record<string, boolean>>({});
+  const [viewerMsgId, setViewerMsgId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -559,21 +752,27 @@ export function ChatRoomView({
   const [openReactionPickerId, setOpenReactionPickerId] = useState<string | null>(null);
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const [sendAnimKey, setSendAnimKey] = useState(0);
 
   const highlightTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const resizeRafRef = useRef<number | null>(null);
   const streamRef = useRef<HTMLElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const previewUrlsRef = useRef<Record<string, string>>({});
+  const attemptedPreviewIdsRef = useRef<Set<string>>(new Set());
+  const activePreviewCountRef = useRef(0);
   const noticeTimerRef = useRef<number | null>(null);
   const isActiveTabRef = useRef(isActiveTab);
   const sessionRef = useRef(session);
+  const messagesRef = useRef<ChatMessageView[]>(messages);
   const roomTitleRef = useRef(session.roomTitle);
   const lastLocalSendMsRef = useRef(0);
   const leavingSelfRef = useRef(false);
   const decryptCacheRef = useRef<WeakMap<CryptoKey, Map<string, ChatMessageView>>>(new WeakMap());
   const knownMessageIdsRef = useRef<Set<string>>(new Set());
+  const initialMsgIdsRef = useRef<Set<string> | null>(null);
   const syncInFlightRef = useRef(false);
   const syncSeqRef = useRef(0);
   const clearEpochRef = useRef(0);
@@ -589,6 +788,10 @@ export function ChatRoomView({
   useEffect(() => {
     sessionRef.current = session;
   }, [session]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   useEffect(() => {
     roomTitleRef.current = roomTitle;
@@ -814,12 +1017,28 @@ export function ChatRoomView({
     return () => clearInterval(timer);
   }, [hasFastTickNeed, revokePreviewUrl]);
 
-  // Keep textarea auto-sized neatly on desktop
+  // Keep textarea auto-sized via rAF and avoid forced reflows when empty
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    if (!draft) {
+      el.style.height = '';
+      return;
+    }
+    if (resizeRafRef.current !== null) {
+      window.cancelAnimationFrame(resizeRafRef.current);
+    }
+    resizeRafRef.current = window.requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    });
+    return () => {
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
+    };
   }, [draft]);
 
   // Initial load + real-time subscription + role sync (scoped strictly to room identity & key)
@@ -833,6 +1052,7 @@ export function ChatRoomView({
     const adminToken = session.adminToken;
 
     hasInitialScrolledRef.current = false;
+    initialMsgIdsRef.current = null;
 
     async function syncRoomState(showLoader: boolean, checkLookup: boolean) {
       if (!showLoader && syncInFlightRef.current) return;
@@ -892,14 +1112,35 @@ export function ChatRoomView({
 
         if (clearEpochRef.current === startClearEpoch) {
           setMessages((prev) => {
-            // Preserve any message sent locally while this snapshot was in flight
+            // Preserve any message sent locally while this snapshot was in flight,
+            // while deduplicating optimistic tmp- entries whose real record just arrived.
             const incomingIds = new Set(decrypted.map((m) => m.id));
+            const prevIds = new Set(prev.map((m) => m.id));
             const next = [...decrypted];
             if (!showLoader) {
               for (const existing of prev) {
-                if (
-                  !incomingIds.has(existing.id) &&
-                  !isExpired(existing.expiresAt) &&
+                if (incomingIds.has(existing.id) || isExpired(existing.expiresAt)) continue;
+                const isTmp = existing.id.startsWith('tmp-');
+                if (isTmp) {
+                  const existingTs = Date.parse(existing.createdAt);
+                  const alreadyArrived = decrypted.some((inc) => {
+                    if (prevIds.has(inc.id)) return false;
+                    if (inc.senderSessionId !== existing.senderSessionId) return false;
+                    if (inc.text !== existing.text) return false;
+                    if (Boolean(inc.reaction) !== Boolean(existing.reaction)) return false;
+                    if (
+                      existing.reaction &&
+                      inc.reaction &&
+                      (inc.reaction.targetId !== existing.reaction.targetId ||
+                        inc.reaction.emoji !== existing.reaction.emoji ||
+                        inc.reaction.action !== existing.reaction.action)
+                    ) {
+                      return false;
+                    }
+                    return Math.abs(Date.parse(inc.createdAt) - existingTs) < 20_000;
+                  });
+                  if (!alreadyArrived) next.push(existing);
+                } else if (
                   existing.senderSessionId === mySessionId &&
                   Date.now() - Date.parse(existing.createdAt) < 15_000
                 ) {
@@ -999,7 +1240,7 @@ export function ChatRoomView({
             if (document.visibilityState === 'visible') {
               void syncRoomState(false, false);
             }
-          }, 3000)
+          }, 1800)
         : null;
 
     const unsubscribe = subscribeToRoom(
@@ -1017,6 +1258,27 @@ export function ChatRoomView({
             }
             setMessages((prev) => {
               if (prev.some((m) => m.id === view.id)) return prev;
+              if (record.senderSessionId === mySessionId) {
+                const viewTs = Date.parse(view.createdAt);
+                const tmpIdx = prev.findIndex(
+                  (m) =>
+                    m.id.startsWith('tmp-') &&
+                    m.senderSessionId === mySessionId &&
+                    m.text === view.text &&
+                    Boolean(m.reaction) === Boolean(view.reaction) &&
+                    (!view.reaction ||
+                      (m.reaction?.targetId === view.reaction.targetId &&
+                        m.reaction?.emoji === view.reaction.emoji &&
+                        m.reaction?.action === view.reaction.action)) &&
+                    Math.abs(Date.parse(m.createdAt) - viewTs) < 20_000
+                );
+                if (tmpIdx !== -1) {
+                  initialMsgIdsRef.current?.add(view.id);
+                  const next = [...prev];
+                  next[tmpIdx] = view;
+                  return next;
+                }
+              }
               return [...prev, view];
             });
             if (
@@ -1033,6 +1295,7 @@ export function ChatRoomView({
           if (!active) return;
           knownMessageIdsRef.current.delete(id);
           revokePreviewUrl(id);
+          setViewerMsgId((curr) => (curr === id ? null : curr));
           setMessages((prev) => prev.filter((m) => m.id !== id));
         },
         onMessagesPurged: (ids) => {
@@ -1042,6 +1305,7 @@ export function ChatRoomView({
             knownMessageIdsRef.current.delete(id);
             revokePreviewUrl(id);
           }
+          setViewerMsgId((curr) => (curr && idSet.has(curr) ? null : curr));
           setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
         },
         onMessagesCleared: () => {
@@ -1051,7 +1315,9 @@ export function ChatRoomView({
           for (const url of Object.values(previewUrlsRef.current)) {
             URL.revokeObjectURL(url);
           }
+          attemptedPreviewIdsRef.current.clear();
           setPreviewUrls({});
+          setViewerMsgId(null);
           setMessages([]);
           showNotice('info', 'Chat history was cleared by an admin.');
         },
@@ -1143,6 +1409,7 @@ export function ChatRoomView({
     if (!isActiveTab || loading) return;
     if (!hasInitialScrolledRef.current) {
       hasInitialScrolledRef.current = true;
+      initialMsgIdsRef.current = new Set(messages.map((m) => m.id));
       bottomRef.current?.scrollIntoView({ behavior: 'auto' });
       return;
     }
@@ -1210,7 +1477,7 @@ export function ChatRoomView({
 
   const submitMessage = async () => {
     const text = draft.trim();
-    if (!text || sending || needsReauth) return;
+    if (!text || needsReauth) return;
 
     if (cooldownRemainingSec > 0) {
       showNotice('error', `Please wait ${cooldownRemainingSec}s before sending another message.`);
@@ -1234,37 +1501,59 @@ export function ChatRoomView({
       }
     }
 
-    setSending(true);
+    const current = sessionRef.current;
     const replyRef = replyingTo ? buildReplyPreview(replyingTo) : undefined;
+    const maxExistingTs = messagesRef.current.reduce(
+      (max, m) => Math.max(max, Date.parse(m.createdAt) || 0),
+      0
+    );
+    const nowIso = new Date(Math.max(Date.now(), maxExistingTs + 1)).toISOString();
+    const tmpId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    // Instant optimistic message display (<10ms perceived latency)
+    const optimisticView: ChatMessageView = {
+      id: tmpId,
+      senderSessionId: current.sessionId,
+      senderNick: current.nick,
+      messageType: 'text',
+      text,
+      fileId: null,
+      replyTo: replyRef,
+      createdAt: nowIso,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    };
+
+    setDraft('');
+    setReplyingTo(null);
+    setSendAnimKey((k) => k + 1);
+    setMessages((prev) => [...prev, optimisticView]);
+    lastLocalSendMsRef.current = Date.now();
+    if (!isAdmin && settings.slowModeSeconds > 0) {
+      setCooldownUntilMs(Date.now() + settings.slowModeSeconds * 1000);
+    }
+
     try {
       const payload: DecryptedMessagePayload = {
         text,
-        senderNick: session.nick,
-        senderSessionId: session.sessionId,
-        sentAt: new Date().toISOString(),
+        senderNick: current.nick,
+        senderSessionId: current.sessionId,
+        sentAt: nowIso,
         ...(replyRef ? { replyTo: replyRef } : {}),
       };
-      const { ciphertext, iv } = await encryptText(session.key, JSON.stringify(payload));
-      const record = await sendEncryptedMessage(session.server, session.roomId, session.memberToken, {
-        senderSessionId: session.sessionId,
+      const { ciphertext, iv } = await encryptText(current.key, JSON.stringify(payload));
+      const record = await sendEncryptedMessage(current.server, current.roomId, current.memberToken, {
+        senderSessionId: current.sessionId,
         messageType: 'text',
         ciphertext,
         iv,
       });
 
-      const sentAtMs = Date.now();
-      lastLocalSendMsRef.current = sentAtMs;
-      if (!isAdmin && settings.slowModeSeconds > 0) {
-        setCooldownUntilMs(sentAtMs + settings.slowModeSeconds * 1000);
-      }
-
-      setDraft('');
-      setReplyingTo(null);
       knownMessageIdsRef.current.add(record.id);
-      const localView: ChatMessageView = {
+      initialMsgIdsRef.current?.add(record.id);
+      const confirmedView: ChatMessageView = {
         id: record.id,
         senderSessionId: record.senderSessionId,
-        senderNick: session.nick,
+        senderNick: current.nick,
         messageType: 'text',
         text,
         fileId: null,
@@ -1272,23 +1561,26 @@ export function ChatRoomView({
         createdAt: record.createdAt,
         expiresAt: record.expiresAt,
       };
-      let keyCache = decryptCacheRef.current.get(session.key);
+      let keyCache = decryptCacheRef.current.get(current.key);
       if (!keyCache) {
         keyCache = new Map();
-        decryptCacheRef.current.set(session.key, keyCache);
+        decryptCacheRef.current.set(current.key, keyCache);
       }
-      keyCache.set(record.id, localView);
+      keyCache.set(record.id, confirmedView);
       setMessages((prev) => {
-        if (prev.some((m) => m.id === record.id)) return prev;
-        return [...prev, localView];
+        const alreadyHasReal = prev.some((m) => m.id === record.id);
+        if (alreadyHasReal) {
+          return prev.filter((m) => m.id !== tmpId);
+        }
+        return prev.map((m) => (m.id === tmpId ? confirmedView : m));
       });
     } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== tmpId));
+      setDraft((curr) => (curr ? curr : text));
       if (err instanceof SendMessageError && err.retryAfterSeconds && err.retryAfterSeconds > 0) {
         setCooldownUntilMs(Date.now() + err.retryAfterSeconds * 1000);
       }
       showNotice('error', err instanceof Error ? err.message : 'Failed to send message.');
-    } finally {
-      setSending(false);
     }
   };
 
@@ -1298,7 +1590,7 @@ export function ChatRoomView({
   };
 
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void submitMessage();
     } else if (e.key === 'Escape' && replyingTo) {
@@ -1311,6 +1603,26 @@ export function ChatRoomView({
     setReplyingTo(msg);
     setOpenReactionPickerId(null);
     window.setTimeout(() => textareaRef.current?.focus(), 0);
+  }, []);
+
+  const handleToggleMobileActions = useCallback((id: string) => {
+    setSelectedMsgId((curr) => (curr === id ? null : id));
+  }, []);
+
+  const handleReplyFromItem = useCallback(
+    (m: ChatMessageView) => {
+      setSelectedMsgId(null);
+      handleStartReply(m);
+    },
+    [handleStartReply]
+  );
+
+  const handleToggleReactionPicker = useCallback((id: string) => {
+    setOpenReactionPickerId((curr) => (curr === id ? null : id));
+  }, []);
+
+  const handleCloseReactionPicker = useCallback(() => {
+    setOpenReactionPickerId(null);
   }, []);
 
   const handleJumpToMessage = useCallback(
@@ -1338,6 +1650,14 @@ export function ChatRoomView({
     e.target.value = '';
     if (!file) return;
 
+    if (needsReauth) {
+      showNotice('error', 'Enter the new group password before sending files.');
+      return;
+    }
+    if (cooldownRemainingSec > 0) {
+      showNotice('error', `Please wait ${cooldownRemainingSec}s before sending a file.`);
+      return;
+    }
     if (!settings.allowFiles) {
       showNotice('error', 'File uploads are disabled by the group admin.');
       return;
@@ -1351,17 +1671,18 @@ export function ChatRoomView({
       return;
     }
 
+    const current = sessionRef.current;
     const cleanName = sanitizeFileName(file.name);
     const mimeType = file.type || 'application/octet-stream';
 
     setUploadingFile(true);
     try {
       const rawBuf = await file.arrayBuffer();
-      const encBlob = await encryptBytes(session.key, rawBuf);
+      const encBlob = await encryptBytes(current.key, rawBuf);
       const metaObj = { name: cleanName, mimeType, size: file.size };
-      const encMeta = await encryptText(session.key, JSON.stringify(metaObj));
+      const encMeta = await encryptText(current.key, JSON.stringify(metaObj));
 
-      const uploaded = await uploadEncryptedFile(session.server, session.roomId, session.memberToken, {
+      const uploaded = await uploadEncryptedFile(current.server, current.roomId, current.memberToken, {
         encryptedBase64: encBlob.encryptedBase64,
         iv: encBlob.iv,
         metaCiphertext: encMeta.ciphertext,
@@ -1372,15 +1693,15 @@ export function ChatRoomView({
       const replyRef = replyingTo ? buildReplyPreview(replyingTo) : undefined;
       const payload: DecryptedMessagePayload = {
         text: cleanName,
-        senderNick: session.nick,
-        senderSessionId: session.sessionId,
+        senderNick: current.nick,
+        senderSessionId: current.sessionId,
         sentAt: new Date().toISOString(),
         fileMeta: metaObj,
         ...(replyRef ? { replyTo: replyRef } : {}),
       };
-      const encMsg = await encryptText(session.key, JSON.stringify(payload));
-      const record = await sendEncryptedMessage(session.server, session.roomId, session.memberToken, {
-        senderSessionId: session.sessionId,
+      const encMsg = await encryptText(current.key, JSON.stringify(payload));
+      const record = await sendEncryptedMessage(current.server, current.roomId, current.memberToken, {
+        senderSessionId: current.sessionId,
         messageType: 'file',
         ciphertext: encMsg.ciphertext,
         iv: encMsg.iv,
@@ -1394,11 +1715,21 @@ export function ChatRoomView({
       }
 
       setReplyingTo(null);
+      setSendAnimKey((k) => k + 1);
       knownMessageIdsRef.current.add(record.id);
+      const sentKind = getMediaKind(mimeType, cleanName);
+      if (isViewableInModal(sentKind)) {
+        const localBlobUrl = URL.createObjectURL(new Blob([rawBuf], { type: mimeType }));
+        attemptedPreviewIdsRef.current.add(record.id);
+        setPreviewUrls((prev) => {
+          if (prev[record.id]) URL.revokeObjectURL(prev[record.id]);
+          return { ...prev, [record.id]: localBlobUrl };
+        });
+      }
       const localView: ChatMessageView = {
         id: record.id,
         senderSessionId: record.senderSessionId,
-        senderNick: session.nick,
+        senderNick: current.nick,
         messageType: 'file',
         text: cleanName,
         fileId: uploaded.fileId,
@@ -1407,10 +1738,10 @@ export function ChatRoomView({
         createdAt: record.createdAt,
         expiresAt: record.expiresAt,
       };
-      let keyCache = decryptCacheRef.current.get(session.key);
+      let keyCache = decryptCacheRef.current.get(current.key);
       if (!keyCache) {
         keyCache = new Map();
-        decryptCacheRef.current.set(session.key, keyCache);
+        decryptCacheRef.current.set(current.key, keyCache);
       }
       keyCache.set(record.id, localView);
       setMessages((prev) => {
@@ -1428,9 +1759,12 @@ export function ChatRoomView({
     }
   };
 
-  const handleDownloadFile = useCallback(async (msg: ChatMessageView) => {
-    if (!msg.fileId) return;
-    setDownloadingFileId(msg.id);
+  const decryptFileToPreviewUrl = useCallback(async (msg: ChatMessageView): Promise<string | null> => {
+    if (!msg.fileId) return null;
+    const existing = previewUrlsRef.current[msg.id];
+    if (existing) return existing;
+
+    setLoadingPreviewIds((prev) => (prev[msg.id] ? prev : { ...prev, [msg.id]: true }));
     try {
       const encFile = await downloadEncryptedFile(
         sessionRef.current.server,
@@ -1440,36 +1774,108 @@ export function ChatRoomView({
       );
       const plainBytes = await decryptBytes(sessionRef.current.key, encFile.encryptedData, encFile.iv);
       const metaJson = await decryptText(sessionRef.current.key, encFile.metaCiphertext, encFile.metaIv);
-      const meta = JSON.parse(metaJson) as { name: string; mimeType: string };
-      const safeName = sanitizeFileName(meta.name || msg.fileMeta?.name || 'file');
+      const meta = JSON.parse(metaJson) as { name?: string; mimeType?: string };
       const mimeType = meta.mimeType || msg.fileMeta?.mimeType || 'application/octet-stream';
+      const blobUrl = URL.createObjectURL(new Blob([plainBytes], { type: mimeType }));
 
-      const blob = new Blob([plainBytes], { type: mimeType });
-      const blobUrl = URL.createObjectURL(blob);
-
-      if (mimeType.startsWith('image/')) {
-        setPreviewUrls((prev) => {
-          if (prev[msg.id]) URL.revokeObjectURL(prev[msg.id]);
-          return { ...prev, [msg.id]: blobUrl };
-        });
-      }
-
-      const anchor = document.createElement('a');
-      anchor.href = blobUrl;
-      anchor.download = safeName;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-
-      if (!mimeType.startsWith('image/')) {
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-      }
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Failed to decrypt file.');
+      setPreviewUrls((prev) => {
+        if (prev[msg.id]) {
+          URL.revokeObjectURL(blobUrl);
+          return prev;
+        }
+        return { ...prev, [msg.id]: blobUrl };
+      });
+      return blobUrl;
+    } catch {
+      return null;
     } finally {
-      setDownloadingFileId(null);
+      setLoadingPreviewIds((prev) => {
+        if (!prev[msg.id]) return prev;
+        const next = { ...prev };
+        delete next[msg.id];
+        return next;
+      });
     }
-  }, [showNotice]);
+  }, []);
+
+  const handlePreviewMedia = useCallback(
+    async (msg: ChatMessageView) => {
+      attemptedPreviewIdsRef.current.add(msg.id);
+      const url = await decryptFileToPreviewUrl(msg);
+      if (!url) {
+        showNotice('error', 'Failed to decrypt media preview.');
+        return;
+      }
+      const kind = getMediaKind(msg.fileMeta?.mimeType, msg.fileMeta?.name ?? msg.text);
+      if (kind === 'image' || kind === 'pdf' || kind === 'video') {
+        setViewerMsgId(msg.id);
+      }
+    },
+    [decryptFileToPreviewUrl, showNotice]
+  );
+
+  const handleOpenViewer = useCallback((msgId: string) => {
+    setViewerMsgId(msgId);
+  }, []);
+
+  const handleDownloadFile = useCallback(
+    async (msg: ChatMessageView) => {
+      if (!msg.fileId) return;
+      const safeName = sanitizeFileName(msg.fileMeta?.name || 'file');
+      const existingUrl = previewUrlsRef.current[msg.id];
+      if (existingUrl) {
+        const anchor = document.createElement('a');
+        anchor.href = existingUrl;
+        anchor.download = safeName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        return;
+      }
+
+      setDownloadingFileId(msg.id);
+      try {
+        const encFile = await downloadEncryptedFile(
+          sessionRef.current.server,
+          sessionRef.current.roomId,
+          msg.fileId,
+          sessionRef.current.memberToken
+        );
+        const plainBytes = await decryptBytes(sessionRef.current.key, encFile.encryptedData, encFile.iv);
+        const metaJson = await decryptText(sessionRef.current.key, encFile.metaCiphertext, encFile.metaIv);
+        const meta = JSON.parse(metaJson) as { name: string; mimeType: string };
+        const resolvedName = sanitizeFileName(meta.name || msg.fileMeta?.name || 'file');
+        const mimeType = meta.mimeType || msg.fileMeta?.mimeType || 'application/octet-stream';
+        const kind = getMediaKind(mimeType, resolvedName);
+
+        const blobUrl = URL.createObjectURL(new Blob([plainBytes], { type: mimeType }));
+
+        if (isViewableInModal(kind)) {
+          attemptedPreviewIdsRef.current.add(msg.id);
+          setPreviewUrls((prev) => {
+            if (prev[msg.id]) URL.revokeObjectURL(prev[msg.id]);
+            return { ...prev, [msg.id]: blobUrl };
+          });
+        }
+
+        const anchor = document.createElement('a');
+        anchor.href = blobUrl;
+        anchor.download = resolvedName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+
+        if (!isViewableInModal(kind)) {
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+        }
+      } catch (err) {
+        showNotice('error', err instanceof Error ? err.message : 'Failed to decrypt file.');
+      } finally {
+        setDownloadingFileId(null);
+      }
+    },
+    [showNotice]
+  );
 
   const handleDecision = async (req: JoinRequestRecord, decision: 'approved' | 'rejected') => {
     if (!isAdmin) return;
@@ -1590,6 +1996,7 @@ export function ChatRoomView({
         await deleteEncryptedMessage(current.server, current.roomId, msgId, token);
         knownMessageIdsRef.current.delete(msgId);
         revokePreviewUrl(msgId);
+        setViewerMsgId((curr) => (curr === msgId ? null : curr));
         setMessages((prev) => prev.filter((m) => m.id !== msgId));
       } catch (err) {
         showNotice('error', err instanceof Error ? err.message : 'Failed to delete message.');
@@ -1623,11 +2030,13 @@ export function ChatRoomView({
     allowFiles: boolean;
     allowJoins: boolean;
     isPublic: boolean;
+    requireApproval: boolean;
     unlockPassword?: string;
     slowModeSeconds: number;
     maxMsgsPerWindow: number;
   }) => {
     let activeKey = sessionRef.current.key;
+    let fingerprint = sessionRef.current.fingerprint;
     let unlockedSession: ActiveSession | null = null;
     if (patch.isPublic && !activeKey.extractable && patch.unlockPassword) {
       const derived = await deriveRoomCrypto(patch.unlockPassword, roomSalt, {
@@ -1640,6 +2049,7 @@ export function ChatRoomView({
         derived.passwordVerifier
       );
       activeKey = derived.key;
+      fingerprint = derived.fingerprint;
       unlockedSession = {
         ...sessionRef.current,
         key: derived.key,
@@ -1655,11 +2065,21 @@ export function ChatRoomView({
       titleIv = enc.iv;
     }
 
+    const publicKeyEnvelope =
+      patch.isPublic && !patch.requireApproval
+        ? await serializePublicKeyEnvelope(activeKey, {
+            fingerprint,
+            roomTitle: patch.roomTitle ?? roomTitleRef.current,
+          })
+        : undefined;
+
     const updated = await updateRoomSettings(session.server, session.roomId, authAdminToken, {
       maxFileMb: patch.maxFileMb,
       allowFiles: patch.allowFiles,
       allowJoins: patch.allowJoins,
       isPublic: patch.isPublic,
+      requireApproval: patch.requireApproval,
+      publicKeyEnvelope,
       slowModeSeconds: patch.slowModeSeconds,
       maxMsgsPerWindow: patch.maxMsgsPerWindow,
       titleCiphertext,
@@ -1686,6 +2106,13 @@ export function ChatRoomView({
       extractable: settings.isPublic || sessionRef.current.rememberSession !== false,
     });
     const encTitle = await encryptText(derived.key, roomTitle);
+    const publicKeyEnvelope =
+      settings.isPublic && settings.requireApproval === false
+        ? await serializePublicKeyEnvelope(derived.key, {
+            fingerprint: derived.fingerprint,
+            roomTitle,
+          })
+        : undefined;
 
     const updated = await rotateRoomPassword(session.server, session.roomId, authAdminToken, {
       salt: newSalt,
@@ -1693,6 +2120,7 @@ export function ChatRoomView({
       titleCiphertext: encTitle.ciphertext,
       titleIv: encTitle.iv,
       clearMessages,
+      publicKeyEnvelope,
     });
 
     const nextVersion = updated.settings?.passwordVersion ?? settings.passwordVersion + 1;
@@ -1702,7 +2130,9 @@ export function ChatRoomView({
       clearEpochRef.current += 1;
       knownMessageIdsRef.current.clear();
       for (const url of Object.values(previewUrlsRef.current)) URL.revokeObjectURL(url);
+      attemptedPreviewIdsRef.current.clear();
       setPreviewUrls({});
+      setViewerMsgId(null);
       setMessages([]);
     }
     setNeedsReauth(false);
@@ -1720,7 +2150,9 @@ export function ChatRoomView({
     clearEpochRef.current += 1;
     knownMessageIdsRef.current.clear();
     for (const url of Object.values(previewUrlsRef.current)) URL.revokeObjectURL(url);
+    attemptedPreviewIdsRef.current.clear();
     setPreviewUrls({});
+    setViewerMsgId(null);
     setMessages([]);
   };
 
@@ -1751,6 +2183,73 @@ export function ChatRoomView({
   const visibleMessages = useMemo(
     () => messages.filter((m) => !m.reaction && !isExpired(m.expiresAt, nowMs)),
     [messages, nowMs]
+  );
+
+  // Auto-decrypt small/medium media previews in background (max 2 concurrent)
+  useEffect(() => {
+    if (loading || needsReauth || !isActiveTab) return;
+    let cancelled = false;
+
+    const queue = visibleMessages.filter((msg) => {
+      if (msg.messageType !== 'file' || !msg.fileId || msg.decryptFailed) return false;
+      if (previewUrlsRef.current[msg.id]) return false;
+      if (attemptedPreviewIdsRef.current.has(msg.id)) return false;
+      const kind = getMediaKind(msg.fileMeta?.mimeType, msg.fileMeta?.name ?? msg.text);
+      return isAutoPreviewable(kind, msg.fileMeta?.size);
+    });
+
+    if (queue.length === 0) return;
+
+    const pump = () => {
+      while (!cancelled && activePreviewCountRef.current < 2 && queue.length > 0) {
+        const next = queue.shift()!;
+        if (previewUrlsRef.current[next.id] || attemptedPreviewIdsRef.current.has(next.id)) {
+          continue;
+        }
+        attemptedPreviewIdsRef.current.add(next.id);
+        activePreviewCountRef.current += 1;
+        void decryptFileToPreviewUrl(next).finally(() => {
+          activePreviewCountRef.current = Math.max(0, activePreviewCountRef.current - 1);
+          if (!cancelled) pump();
+        });
+      }
+    };
+
+    pump();
+    return () => {
+      cancelled = true;
+    };
+  }, [decryptFileToPreviewUrl, isActiveTab, loading, needsReauth, visibleMessages]);
+
+  const mediaViewerItems: MediaViewerItem[] = useMemo(() => {
+    const items: MediaViewerItem[] = [];
+    for (const msg of visibleMessages) {
+      if (msg.messageType !== 'file' || !msg.fileId) continue;
+      const url = previewUrls[msg.id];
+      if (!url) continue;
+      const name = msg.fileMeta?.name ?? msg.text;
+      const kind = getMediaKind(msg.fileMeta?.mimeType, name);
+      if (!isViewableInModal(kind)) continue;
+      items.push({
+        id: msg.id,
+        url,
+        name,
+        kind,
+        mimeType: msg.fileMeta?.mimeType,
+        size: msg.fileMeta?.size,
+        senderNick: msg.senderNick,
+        timeLabel: formatClockTime(msg.createdAt),
+      });
+    }
+    return items;
+  }, [previewUrls, visibleMessages]);
+
+  const handleDownloadViewerItem = useCallback(
+    (id: string) => {
+      const target = visibleMessages.find((m) => m.id === id);
+      if (target) void handleDownloadFile(target);
+    },
+    [handleDownloadFile, visibleMessages]
   );
 
   const reactionsByTarget = useMemo(() => {
@@ -1800,7 +2299,7 @@ export function ChatRoomView({
   const handleToggleReaction = useCallback(
     async (targetId: string, emoji: string) => {
       setOpenReactionPickerId(null);
-      if (needsReauth) return;
+      if (needsReauth || targetId.startsWith('tmp-')) return;
       if (cooldownRemainingSec > 0) {
         showNotice('error', `Please wait ${cooldownRemainingSec}s before reacting.`);
         return;
@@ -1808,14 +2307,34 @@ export function ChatRoomView({
       const existing = reactionsByTarget[targetId]?.find((r) => r.emoji === emoji);
       const action: 'add' | 'remove' = existing?.reactedByMe ? 'remove' : 'add';
       const current = sessionRef.current;
+      const reactionPayload = { targetId, emoji, action };
+      const maxExistingTs = messagesRef.current.reduce(
+        (max, m) => Math.max(max, Date.parse(m.createdAt) || 0),
+        0
+      );
+      const nowIso = new Date(Math.max(Date.now(), maxExistingTs + 1)).toISOString();
+      const tmpId = `tmp-rx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      // Instant optimistic reaction toggle (0ms perceived latency)
+      const optimisticEvent: ChatMessageView = {
+        id: tmpId,
+        senderSessionId: current.sessionId,
+        senderNick: current.nick,
+        messageType: 'text',
+        text: '',
+        fileId: null,
+        reaction: reactionPayload,
+        createdAt: nowIso,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      };
+      setMessages((prev) => [...prev, optimisticEvent]);
 
       try {
-        const reactionPayload = { targetId, emoji, action };
         const payload: DecryptedMessagePayload = {
           text: '',
           senderNick: current.nick,
           senderSessionId: current.sessionId,
-          sentAt: new Date().toISOString(),
+          sentAt: nowIso,
           reaction: reactionPayload,
         };
         const { ciphertext, iv } = await encryptText(current.key, JSON.stringify(payload));
@@ -1838,7 +2357,8 @@ export function ChatRoomView({
         }
 
         knownMessageIdsRef.current.add(record.id);
-        const localEvent: ChatMessageView = {
+        initialMsgIdsRef.current?.add(record.id);
+        const confirmedEvent: ChatMessageView = {
           id: record.id,
           senderSessionId: record.senderSessionId,
           senderNick: current.nick,
@@ -1854,12 +2374,17 @@ export function ChatRoomView({
           keyCache = new Map();
           decryptCacheRef.current.set(current.key, keyCache);
         }
-        keyCache.set(record.id, localEvent);
+        keyCache.set(record.id, confirmedEvent);
         setMessages((prev) => {
-          if (prev.some((m) => m.id === record.id)) return prev;
-          return [...prev, localEvent];
+          const alreadyHasReal = prev.some((m) => m.id === record.id);
+          if (alreadyHasReal) {
+            return prev.filter((m) => m.id !== tmpId);
+          }
+          return prev.map((m) => (m.id === tmpId ? confirmedEvent : m));
         });
       } catch (err) {
+        // Roll back optimistic reaction on failure
+        setMessages((prev) => prev.filter((m) => m.id !== tmpId));
         if (err instanceof SendMessageError && err.retryAfterSeconds && err.retryAfterSeconds > 0) {
           setCooldownUntilMs(Date.now() + err.retryAfterSeconds * 1000);
         }
@@ -1869,9 +2394,18 @@ export function ChatRoomView({
     [cooldownRemainingSec, isAdmin, needsReauth, reactionsByTarget, settings.slowModeSeconds, showNotice]
   );
 
+  const handleToggleReactionFromItem = useCallback(
+    (id: string, emoji: string) => {
+      setSelectedMsgId(null);
+      void handleToggleReaction(id, emoji);
+    },
+    [handleToggleReaction]
+  );
+
   const policySummary = useMemo(() => {
     const parts = [`${members.length} ${members.length === 1 ? 'member' : 'members'}`];
     if (settings.isPublic) parts.push('Public');
+    if (settings.requireApproval === false) parts.push('Instant join');
     parts.push(settings.allowFiles ? `Max ${settings.maxFileMb} MB` : 'Files off');
     if (settings.slowModeSeconds > 0) parts.push(`Slow ${settings.slowModeSeconds}s`);
     if (!settings.allowJoins) parts.push('Joins locked');
@@ -1879,7 +2413,7 @@ export function ChatRoomView({
   }, [members.length, settings]);
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-[var(--q-surface)] text-[var(--q-ink)] pt-[env(safe-area-inset-top,0px)] lg:pt-0 pb-[env(safe-area-inset-bottom,0px)] lg:pb-0">
+    <div className="q-glass-sidebar flex flex-col h-full text-[var(--q-ink)] pt-[env(safe-area-inset-top,0px)] lg:pt-0 pb-[env(safe-area-inset-bottom,0px)] lg:pb-0">
       {/* Room header */}
       <div className="px-4 py-4 border-b border-[var(--q-border)] space-y-3 shrink-0">
         <div className="flex items-center justify-between gap-2">
@@ -2078,19 +2612,6 @@ export function ChatRoomView({
 
       {/* Bottom controls */}
       <div className="p-3 border-t border-[var(--q-border)] space-y-2 shrink-0">
-        {onOpenAppearance && (
-          <button
-            type="button"
-            onClick={() => {
-              setSidebarOpen(false);
-              onOpenAppearance();
-            }}
-            className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--q-border)] bg-[var(--q-elevated)] hover:border-[var(--q-border-strong)] text-xs font-medium text-[var(--q-ink)] transition-colors"
-          >
-            <Palette className="w-3.5 h-3.5" aria-hidden="true" />
-            Appearance &amp; font
-          </button>
-        )}
         {isAdmin && (
           <button
             type="button"
@@ -2098,7 +2619,7 @@ export function ChatRoomView({
               setSidebarOpen(false);
               setSettingsOpen(true);
             }}
-            className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--q-border)] bg-[var(--q-elevated)] hover:border-[var(--q-border-strong)] text-xs font-medium text-[var(--q-ink)] transition-colors"
+            className="q-glass-control w-full h-9 px-3 inline-flex items-center gap-2 rounded-xl border hover:border-[var(--q-border-strong)] text-xs font-medium text-[var(--q-ink)] transition-colors"
           >
             <Settings className="w-3.5 h-3.5" aria-hidden="true" />
             Group settings
@@ -2108,7 +2629,7 @@ export function ChatRoomView({
           type="button"
           disabled={leaving}
           onClick={() => void handleLeaveSelf()}
-          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-md text-xs font-medium text-[var(--q-ink-secondary)] hover:text-[#f0b4b4] hover:bg-[#d85c5c]/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          className="w-full h-9 px-3 inline-flex items-center gap-2 rounded-xl text-xs font-medium text-[var(--q-ink-secondary)] hover:text-[#f0b4b4] hover:bg-[#d85c5c]/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
           {leaving ? 'Leaving...' : 'Leave this group'}
@@ -2118,7 +2639,7 @@ export function ChatRoomView({
   );
 
   return (
-    <div className="flex-1 flex min-w-0 h-full overflow-hidden bg-[var(--q-canvas)] text-[var(--q-ink)]">
+    <div className="q-chat-shell flex-1 flex min-w-0 h-full overflow-hidden text-[var(--q-ink)]">
       {/* Desktop room sidebar */}
       <aside className="hidden lg:block w-[264px] border-r border-[var(--q-border)] shrink-0 h-full">
         {sidebarContent}
@@ -2130,20 +2651,20 @@ export function ChatRoomView({
           <div className="w-[272px] max-w-[85vw] h-full border-r border-[var(--q-border)] shrink-0">
             {sidebarContent}
           </div>
-          <div className="flex-1 bg-black/70" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
+          <div className="q-glass-backdrop flex-1" onClick={() => setSidebarOpen(false)} aria-hidden="true" />
         </div>
       )}
 
       {/* Full-width main chat pane */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Top bar */}
-        <header className="h-14 px-3 sm:px-6 lg:px-7 border-b border-[var(--q-border)] bg-[var(--q-canvas)] flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+        <header className="q-glass-header h-14 px-3 sm:px-6 lg:px-7 border-b flex items-center justify-between gap-2 sm:gap-4 shrink-0 z-10">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
               aria-label="Open group panel"
-              className="lg:hidden h-9 w-9 inline-flex items-center justify-center -ml-1 rounded-md text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] shrink-0"
+              className="lg:hidden h-9 w-9 inline-flex items-center justify-center -ml-1 rounded-xl text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -2162,21 +2683,9 @@ export function ChatRoomView({
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                className="lg:hidden h-8 px-2 rounded-md bg-[#d2943a]/15 text-[#e6b364] text-xs font-medium whitespace-nowrap tabular-nums"
+                className="lg:hidden h-8 px-2 rounded-lg bg-[#d2943a]/15 text-[#e6b364] text-xs font-medium whitespace-nowrap tabular-nums"
               >
                 {pendingRequests.length}
-              </button>
-            )}
-            {onOpenAppearance && (
-              <button
-                type="button"
-                onClick={onOpenAppearance}
-                aria-label="Open appearance settings"
-                title="Theme, font & chat appearance"
-                className="h-9 w-9 sm:w-auto sm:h-8 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-md border border-[var(--q-border)] hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
-              >
-                <Palette className="w-4 h-4 sm:w-3.5 sm:h-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Appearance</span>
               </button>
             )}
             {isAdmin && (
@@ -2184,17 +2693,17 @@ export function ChatRoomView({
                 type="button"
                 onClick={() => setSettingsOpen(true)}
                 aria-label="Open group settings"
-                className="h-9 w-9 sm:w-auto sm:h-8 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-md border border-[var(--q-border)] hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
+                className="q-glass-control h-9 w-9 sm:w-auto sm:h-8 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl border hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
               >
                 <Settings className="w-4 h-4 sm:w-3.5 sm:h-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Settings</span>
+                <span className="hidden sm:inline">Group settings</span>
               </button>
             )}
             <button
               type="button"
               onClick={handleManualPurge}
               aria-label="Purge expired messages"
-              className="h-9 w-9 sm:w-auto sm:h-8 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-md border border-[var(--q-border)] hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
+              className="q-glass-control h-9 w-9 sm:w-auto sm:h-8 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl border hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
             >
               <Clock className="w-4 h-4 sm:w-3.5 sm:h-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Purge expired</span>
@@ -2269,6 +2778,9 @@ export function ChatRoomView({
                 const previewUrl = previewUrls[msg.id];
                 const isSenderAdmin = adminSessionIds.has(msg.senderSessionId);
 
+                const animateIn =
+                  initialMsgIdsRef.current !== null && !initialMsgIdsRef.current.has(msg.id);
+
                 return (
                   <ChatMessageItem
                     key={msg.id}
@@ -2280,29 +2792,24 @@ export function ChatRoomView({
                     expiring={expiring}
                     remainingTtl={remainingTtl}
                     previewUrl={previewUrl}
+                    isLoadingPreview={Boolean(loadingPreviewIds[msg.id])}
                     isDownloading={downloadingFileId === msg.id}
                     isHighlighted={highlightedMsgId === msg.id}
-                    reactions={reactionsByTarget[msg.id] ?? []}
+                    reactions={reactionsByTarget[msg.id] ?? EMPTY_REACTIONS}
                     reactionPickerOpen={openReactionPickerId === msg.id}
                     mobileActionsOpen={selectedMsgId === msg.id}
+                    isFirstMessage={idx === 0}
+                    animateIn={animateIn}
                     appearance={appearance}
-                    onToggleMobileActions={(id) =>
-                      setSelectedMsgId((curr) => (curr === id ? null : id))
-                    }
+                    onToggleMobileActions={handleToggleMobileActions}
                     onDelete={handleDeleteMessage}
                     onDownload={handleDownloadFile}
-                    onReply={(m) => {
-                      setSelectedMsgId(null);
-                      handleStartReply(m);
-                    }}
-                    onToggleReactionPicker={(id) =>
-                      setOpenReactionPickerId((curr) => (curr === id ? null : id))
-                    }
-                    onCloseReactionPicker={() => setOpenReactionPickerId(null)}
-                    onToggleReaction={(id, emoji) => {
-                      setSelectedMsgId(null);
-                      void handleToggleReaction(id, emoji);
-                    }}
+                    onPreviewMedia={handlePreviewMedia}
+                    onOpenViewer={handleOpenViewer}
+                    onReply={handleReplyFromItem}
+                    onToggleReactionPicker={handleToggleReactionPicker}
+                    onCloseReactionPicker={handleCloseReactionPicker}
+                    onToggleReaction={handleToggleReactionFromItem}
                     onJumpToMessage={handleJumpToMessage}
                   />
                 );
@@ -2343,9 +2850,9 @@ export function ChatRoomView({
             {reauthError && <p className="mt-2 text-xs text-[#f0b4b4]">{reauthError}</p>}
           </footer>
         ) : (
-          <footer className="border-t border-[var(--q-border)] bg-[var(--q-canvas)] px-3 sm:px-6 lg:px-8 pt-2.5 sm:pt-3 pb-[max(0.625rem,env(safe-area-inset-bottom))] shrink-0 w-full space-y-2">
+          <footer className="q-glass-composer-wrap px-3 sm:px-6 lg:px-8 pt-2.5 sm:pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shrink-0 w-full space-y-2 z-10">
             {replyingTo && (
-              <div className="flex items-center justify-between gap-3 pl-3 pr-2 py-2 rounded-lg border border-[var(--q-border)] border-l-2 border-l-[var(--q-accent)] bg-[var(--q-surface)]">
+              <div className="q-glass-control q-reply-bar-in flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border">
                 <div className="min-w-0 flex items-start gap-2">
                   <Reply className="w-3.5 h-3.5 mt-0.5 text-[var(--q-ink-secondary)] shrink-0" aria-hidden="true" />
                   <div className="min-w-0">
@@ -2362,14 +2869,17 @@ export function ChatRoomView({
                   type="button"
                   onClick={() => setReplyingTo(null)}
                   aria-label="Cancel reply"
-                  className="p-1.5 rounded-md text-[var(--q-ink-muted)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors shrink-0"
+                  className="p-1.5 rounded-lg text-[var(--q-ink-muted)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             )}
 
-            <form onSubmit={handleFormSubmit} className="flex items-end gap-2 sm:gap-2.5 w-full">
+            <form
+              onSubmit={handleFormSubmit}
+              className="q-glass-composer-bar flex items-end gap-2 p-1.5 rounded-2xl border w-full"
+            >
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2387,7 +2897,7 @@ export function ChatRoomView({
                     ? `Attach file (max ${settings.maxFileMb} MB)`
                     : 'File uploads disabled by admin'
                 }
-                className="h-10 w-10 inline-flex items-center justify-center rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)] text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+                className="h-9 w-9 inline-flex items-center justify-center rounded-xl text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:bg-[var(--q-ink)]/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
               >
                 <Paperclip className="w-4 h-4" />
               </button>
@@ -2425,16 +2935,21 @@ export function ChatRoomView({
                         : 'Message...'
                 }
                 aria-label="Encrypted message text"
-                className="flex-1 min-h-[40px] max-h-[128px] sm:max-h-[140px] px-3 sm:px-3.5 py-2.5 rounded-lg bg-[var(--q-surface)] border border-[var(--q-border)] leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:border-[var(--q-border-strong)] focus:outline-none transition-colors min-w-0 resize-none"
+                className="flex-1 min-h-[36px] max-h-[128px] sm:max-h-[140px] px-2 py-1.5 bg-transparent leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:outline-none transition-colors min-w-0 resize-none"
               />
 
               <button
                 type="submit"
-                disabled={sending || !draft.trim() || cooldownRemainingSec > 0}
+                disabled={!draft.trim() || cooldownRemainingSec > 0}
+                data-ready={Boolean(draft.trim() && cooldownRemainingSec === 0)}
                 aria-label="Send message"
-                className="h-10 w-10 sm:w-auto sm:px-4 inline-flex items-center justify-center gap-2 rounded-lg bg-[var(--q-accent)] hover:bg-[var(--q-accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed text-[var(--q-accent-text)] font-semibold text-sm transition-colors shrink-0 whitespace-nowrap tabular-nums"
+                className="q-send-btn h-9 w-9 sm:w-auto sm:px-3.5 inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--q-accent)] hover:bg-[var(--q-accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed text-[var(--q-accent-text)] font-semibold text-sm shrink-0 whitespace-nowrap tabular-nums"
               >
-                <Send className="w-4 h-4" aria-hidden="true" />
+                <Send
+                  key={sendAnimKey}
+                  className={`w-4 h-4 ${sendAnimKey > 0 ? 'q-send-icon-launch' : ''}`}
+                  aria-hidden="true"
+                />
                 <span className="hidden sm:inline">
                   {cooldownRemainingSec > 0 ? `Wait ${cooldownRemainingSec}s` : 'Send'}
                 </span>
@@ -2460,6 +2975,15 @@ export function ChatRoomView({
           onDestroyRoom={handleDestroyRoom}
         />
       )}
+
+      {/* In-app Encrypted Media Viewer */}
+      <MediaViewerModal
+        items={mediaViewerItems}
+        activeId={viewerMsgId}
+        onSelect={setViewerMsgId}
+        onDownload={handleDownloadViewerItem}
+        onClose={() => setViewerMsgId(null)}
+      />
     </div>
   );
 }

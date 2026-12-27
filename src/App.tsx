@@ -92,6 +92,52 @@ export default function App() {
     setShowingEntry(false);
   }, []);
 
+  const handleJoinedDirect = useCallback(
+    (data: {
+      server: ServerConfig;
+      room: PublicRoomRecord;
+      roomTitle: string;
+      nick: string;
+      sessionId: string;
+      memberToken: string;
+      fingerprint: string;
+      rememberSession: boolean;
+      key: CryptoKey;
+    }) => {
+      setExitBanner(null);
+      setReadmeAcknowledged(true);
+      const session: ActiveSession = {
+        server: data.server,
+        roomId: data.room.id,
+        roomTitle: data.roomTitle,
+        role: 'member',
+        isOwner: false,
+        nick: data.nick,
+        sessionId: data.sessionId,
+        memberToken: data.memberToken,
+        fingerprint: data.fingerprint,
+        key: data.key,
+        salt: data.room.salt,
+        passwordVersion: data.room.settings?.passwordVersion ?? 1,
+        createdAt: data.room.createdAt,
+        rememberSession: data.rememberSession,
+      };
+      if (data.rememberSession) {
+        void saveActiveSession(session);
+      } else {
+        clearSavedSession(session.roomId);
+      }
+      setRooms((prev) => {
+        const next = prev.filter((item) => getRoomId(item) !== session.roomId);
+        next.push({ kind: 'chat', session });
+        return next;
+      });
+      setActiveRoomId(session.roomId);
+      setShowingEntry(false);
+    },
+    []
+  );
+
   const handleRoomCreated = useCallback(
     (data: {
       server: ServerConfig;
@@ -292,7 +338,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-dvh w-full overflow-hidden bg-[var(--q-canvas)] text-[var(--q-ink)] flex flex-col lg:flex-row">
+    <div className="q-chat-shell h-dvh w-full overflow-hidden text-[var(--q-ink)] flex flex-col lg:flex-row">
       {/* Multi-group rail visible whenever the user has at least 1 open group */}
       {rooms.length > 0 && (
         <RoomRail
@@ -344,7 +390,6 @@ export default function App() {
                   session={entry.session}
                   isActiveTab={isVisible}
                   appearance={appearance}
-                  onOpenAppearance={() => setAppearanceOpen(true)}
                   onSessionUpdated={handleSessionUpdated}
                   onRoomMetaUpdate={handleRoomMetaUpdate}
                   onExit={handleExitRoom}
@@ -366,6 +411,7 @@ export default function App() {
               onCancel={rooms.length > 0 ? () => setShowingEntry(false) : undefined}
               onOpenExistingRoom={(roomId) => handleSelectRoom(roomId)}
               onJoinedPending={handleJoinedPending}
+              onJoinedDirect={handleJoinedDirect}
               onRoomCreated={handleRoomCreated}
             />
           </div>

@@ -22,6 +22,7 @@ export interface AppearancePreferences {
   fontSize: FontSizeId;
   density: DensityId;
   bubbleRadius: BubbleRadiusId;
+  liquidGlass: boolean;
   showAvatars: boolean;
   showTtl: boolean;
 }
@@ -354,6 +355,7 @@ export const DEFAULT_APPEARANCE: AppearancePreferences = {
   fontSize: 'md',
   density: 'comfortable',
   bubbleRadius: 'soft',
+  liquidGlass: true,
   showAvatars: true,
   showTtl: true,
 };
@@ -395,6 +397,10 @@ export function loadAppearance(): AppearancePreferences {
       bubbleRadius: RADIUS_OPTIONS.some((r) => r.id === parsed.bubbleRadius)
         ? (parsed.bubbleRadius as BubbleRadiusId)
         : DEFAULT_APPEARANCE.bubbleRadius,
+      liquidGlass:
+        typeof parsed.liquidGlass === 'boolean'
+          ? parsed.liquidGlass
+          : DEFAULT_APPEARANCE.liquidGlass,
       showAvatars:
         typeof parsed.showAvatars === 'boolean'
           ? parsed.showAvatars
@@ -424,6 +430,7 @@ export function applyAppearanceToDocument(prefs: AppearancePreferences): void {
   const radius = getRadiusById(prefs.bubbleRadius);
 
   root.dataset.palette = palette.id;
+  root.dataset.glass = prefs.liquidGlass ? 'glass' : 'simple';
   root.style.setProperty('--q-canvas', palette.vars.canvas);
   root.style.setProperty('--q-rail', palette.vars.rail);
   root.style.setProperty('--q-surface', palette.vars.surface);

@@ -52,6 +52,7 @@ test('appearance preferences round-trip cleanly and sanitize invalid stored valu
     fontSize: 'lg',
     density: 'relaxed',
     bubbleRadius: 'round',
+    liquidGlass: false,
     showAvatars: false,
     showTtl: false,
   });
@@ -61,6 +62,7 @@ test('appearance preferences round-trip cleanly and sanitize invalid stored valu
     fontSize: 'lg',
     density: 'relaxed',
     bubbleRadius: 'round',
+    liquidGlass: false,
     showAvatars: false,
     showTtl: false,
   });
@@ -74,6 +76,7 @@ test('appearance preferences round-trip cleanly and sanitize invalid stored valu
       fontSize: 'huge',
       density: 'chaos',
       bubbleRadius: 'triangle',
+      liquidGlass: 'shiny',
       showAvatars: 'yes',
       showTtl: false,
     })

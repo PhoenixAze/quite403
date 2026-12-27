@@ -333,3 +333,39 @@ export async function unwrapRoomKeyForRequester(
   };
 }
 
+/**
+ * Serializes a room key envelope for public rooms where admin approval is turned off.
+ * Only used when both isPublic === true and requireApproval === false.
+ */
+export async function serializePublicKeyEnvelope(
+  roomKey: CryptoKey,
+  meta: { fingerprint: string; roomTitle: string }
+): Promise<string> {
+  const keyJwk = await exportRoomKeyJwk(roomKey);
+  const envelope: PublicJoinKeyEnvelope = {
+    keyJwk,
+    fingerprint: meta.fingerprint,
+    roomTitle: meta.roomTitle,
+  };
+  return JSON.stringify(envelope);
+}
+
+/**
+ * Parses a public instant-join key envelope returned by the server for an open public room.
+ */
+export async function parsePublicKeyEnvelope(
+  envelopeJson: string,
+  extractable = true
+): Promise<{ key: CryptoKey; fingerprint: string; roomTitle: string }> {
+  const parsed = JSON.parse(envelopeJson) as Partial<PublicJoinKeyEnvelope>;
+  if (!parsed || !parsed.keyJwk || parsed.keyJwk.kty !== 'oct' || typeof parsed.keyJwk.k !== 'string') {
+    throw new Error('Invalid public room key envelope.');
+  }
+  const key = await importRoomKeyJwk(parsed.keyJwk, extractable);
+  return {
+    key,
+    fingerprint: typeof parsed.fingerprint === 'string' && parsed.fingerprint ? parsed.fingerprint : 'Public',
+    roomTitle: typeof parsed.roomTitle === 'string' ? parsed.roomTitle : '',
+  };
+}
+

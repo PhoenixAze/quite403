@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Check, Palette, RotateCcw, Type, X, LayoutList } from 'lucide-react';
+import { Check, LayoutList, Palette, RotateCcw, Settings, Sparkles, Square, Type, X } from 'lucide-react';
 import {
   CHAT_PALETTES,
   DEFAULT_APPEARANCE,
@@ -64,24 +64,24 @@ export function AppearanceModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-2.5 sm:p-4"
+      className="q-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Appearance settings"
+      aria-label="Settings"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[90dvh] flex flex-col rounded-xl border border-[var(--q-border-strong)] bg-[var(--q-surface)] text-[var(--q-ink)] overflow-hidden shadow-2xl"
+        className="q-glass-modal w-full max-w-2xl max-h-[90dvh] flex flex-col rounded-2xl border text-[var(--q-ink)] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[var(--q-border)] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
-            <Palette className="w-4 h-4 text-[var(--q-ink-secondary)]" aria-hidden="true" />
+            <Settings className="w-4 h-4 text-[var(--q-ink-secondary)]" aria-hidden="true" />
             <div>
-              <h2 className="text-sm font-semibold text-[var(--q-ink)]">Appearance</h2>
+              <h2 className="text-sm font-semibold text-[var(--q-ink)]">Settings</h2>
               <p className="text-xs text-[var(--q-ink-muted)]">
-                Saved locally on this device. Applies to all your chats.
+                Visual style, theme, font &amp; chat layout. Saved locally on this device.
               </p>
             </div>
           </div>
@@ -89,7 +89,7 @@ export function AppearanceModal({
             <button
               type="button"
               onClick={() => onChange(DEFAULT_APPEARANCE)}
-              className="h-8 px-2.5 inline-flex items-center gap-1.5 rounded-md border border-[var(--q-border)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] transition-colors"
+              className="h-8 px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-[var(--q-border)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] transition-colors whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
               Reset
@@ -97,8 +97,8 @@ export function AppearanceModal({
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close appearance settings"
-              className="p-1.5 rounded-md text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors"
+              aria-label="Close settings"
+              className="p-1.5 rounded-lg text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -110,11 +110,11 @@ export function AppearanceModal({
           {/* Live chat preview */}
           <section
             aria-label="Live preview"
-            className={`rounded-xl border border-[var(--q-border)] bg-[var(--q-canvas)] p-4 ${previewGapClass}`}
+            className={`q-chat-shell rounded-2xl border border-[var(--q-border)] p-4 ${previewGapClass}`}
           >
             <div className="flex items-end gap-2">
               {preferences.showAvatars && (
-                <span className="w-7 h-7 rounded-full bg-[var(--q-elevated)] border border-[var(--q-border)] text-[10px] font-semibold text-[var(--q-ink-secondary)] flex items-center justify-center shrink-0">
+                <span className="w-7 h-7 rounded-full q-glass-control border text-[10px] font-semibold text-[var(--q-ink-secondary)] flex items-center justify-center shrink-0">
                   AL
                 </span>
               )}
@@ -123,7 +123,7 @@ export function AppearanceModal({
                   alice
                 </span>
                 <div
-                  className={`${previewPadClass} border border-[var(--q-other-border)] bg-[var(--q-other-bg)] text-[var(--q-other-text)]`}
+                  className={`q-glass-bubble-other ${previewPadClass} border text-[var(--q-other-text)]`}
                   style={{
                     borderRadius: `${activeRadius.radius} ${activeRadius.radius} ${activeRadius.radius} ${activeRadius.tail}`,
                     fontFamily: activeFont.stack,
@@ -143,7 +143,7 @@ export function AppearanceModal({
                   </div>
                 </div>
                 <div className="flex items-center gap-1 px-1">
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border border-[var(--q-border)] bg-[var(--q-elevated)] text-[11px] text-[var(--q-ink-secondary)]">
+                  <span className="q-glass-control inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[11px] text-[var(--q-ink-secondary)]">
                     <span className="font-emoji">👍</span>
                     <span className="font-mono tabular-nums">2</span>
                   </span>
@@ -153,7 +153,7 @@ export function AppearanceModal({
 
             <div className="flex justify-end">
               <div
-                className={`${previewPadClass} max-w-[82%] bg-[var(--q-self-bg)] text-[var(--q-self-text)] border border-[var(--q-self-border)]`}
+                className={`q-glass-bubble-self ${previewPadClass} max-w-[82%] text-[var(--q-self-text)] border`}
                 style={{
                   borderRadius: `${activeRadius.radius} ${activeRadius.radius} ${activeRadius.tail} ${activeRadius.radius}`,
                   fontFamily: activeFont.stack,
@@ -161,11 +161,11 @@ export function AppearanceModal({
                   lineHeight: activeSize.lineHeight,
                 }}
               >
-                <div className="mb-1.5 pl-2 border-l-2 border-current/35 text-[11px] opacity-80 leading-snug">
+                <div className="mb-1.5 px-2.5 py-1 rounded-md bg-black/10 text-[11px] opacity-80 leading-snug">
                   <span className="font-semibold block">alice</span>
                   <span className="line-clamp-1">Did you check the new encrypted group layout?</span>
                 </div>
-                <p>Yes — dark palette feels much calmer on the eyes.</p>
+                <p>Yes — the glass surfaces look crisp and calm.</p>
                 <div
                   className="mt-1.5 flex items-center justify-end gap-1.5 text-[10px] font-mono tabular-nums"
                   style={{ color: 'var(--q-self-muted)' }}
@@ -182,11 +182,70 @@ export function AppearanceModal({
             </div>
           </section>
 
+          {/* Visual style: Liquid Glass vs Simple */}
+          <section className="space-y-3">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--q-ink-muted)]" aria-hidden="true" />
+              <h3 className="text-xs font-semibold text-[var(--q-ink-secondary)]">
+                Visual style
+              </h3>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => update('liquidGlass', true)}
+                aria-pressed={preferences.liquidGlass}
+                className={`rounded-xl p-3 text-left border transition-colors ${
+                  preferences.liquidGlass
+                    ? 'border-[var(--q-accent)] bg-[var(--q-elevated)]'
+                    : 'border-[var(--q-border)] bg-[var(--q-canvas)] hover:border-[var(--q-border-strong)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--q-ink)]">
+                    <Sparkles className="w-3.5 h-3.5 text-[var(--q-ink-secondary)]" aria-hidden="true" />
+                    Liquid Glass
+                  </span>
+                  {preferences.liquidGlass && (
+                    <Check className="w-3.5 h-3.5 text-[var(--q-accent)] shrink-0" aria-hidden="true" />
+                  )}
+                </div>
+                <span className="block text-[11px] text-[var(--q-ink-muted)] mt-1">
+                  Translucent frosted surfaces and subtle depth.
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => update('liquidGlass', false)}
+                aria-pressed={!preferences.liquidGlass}
+                className={`rounded-xl p-3 text-left border transition-colors ${
+                  !preferences.liquidGlass
+                    ? 'border-[var(--q-accent)] bg-[var(--q-elevated)]'
+                    : 'border-[var(--q-border)] bg-[var(--q-canvas)] hover:border-[var(--q-border-strong)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--q-ink)]">
+                    <Square className="w-3.5 h-3.5 text-[var(--q-ink-secondary)]" aria-hidden="true" />
+                    Simple
+                  </span>
+                  {!preferences.liquidGlass && (
+                    <Check className="w-3.5 h-3.5 text-[var(--q-accent)] shrink-0" aria-hidden="true" />
+                  )}
+                </div>
+                <span className="block text-[11px] text-[var(--q-ink-muted)] mt-1">
+                  Solid flat surfaces, no blur. Best for older or low-power devices.
+                </span>
+              </button>
+            </div>
+          </section>
+
           {/* Dark theme palettes */}
           <section className="space-y-3">
             <div className="flex items-center gap-2">
               <Palette className="w-3.5 h-3.5 text-[var(--q-ink-muted)]" aria-hidden="true" />
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--q-ink-secondary)]">
+              <h3 className="text-xs font-semibold text-[var(--q-ink-secondary)]">
                 Dark color palette
               </h3>
             </div>
@@ -238,7 +297,7 @@ export function AppearanceModal({
           <section className="space-y-4">
             <div className="flex items-center gap-2">
               <Type className="w-3.5 h-3.5 text-[var(--q-ink-muted)]" aria-hidden="true" />
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--q-ink-secondary)]">
+              <h3 className="text-xs font-semibold text-[var(--q-ink-secondary)]">
                 Typography
               </h3>
             </div>
@@ -310,7 +369,7 @@ export function AppearanceModal({
           <section className="space-y-4">
             <div className="flex items-center gap-2">
               <LayoutList className="w-3.5 h-3.5 text-[var(--q-ink-muted)]" aria-hidden="true" />
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--q-ink-secondary)]">
+              <h3 className="text-xs font-semibold text-[var(--q-ink-secondary)]">
                 Chat layout
               </h3>
             </div>

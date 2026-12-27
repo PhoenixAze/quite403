@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, ArrowRight, Eye, EyeOff, Palette, RefreshCw } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Eye, EyeOff, Info, RefreshCw, Settings } from 'lucide-react';
 import type { PublicRoomRecord, RoomLookupRecord, ServerConfig } from '../types';
 import {
   formatRoomId,
@@ -17,9 +17,11 @@ import {
   deriveRoomCrypto,
   encryptText,
   generateJoinKeyPair,
+  parsePublicKeyEnvelope,
   randomSaltBase64,
   randomSessionId,
   randomToken,
+  serializePublicKeyEnvelope,
 } from '../lib/crypto';
 import { resolveAppServerConfig } from '../lib/appConfig';
 import { createRoom, JoinRequestError, lookupRoom, submitJoinRequest } from '../lib/chatBackend';
@@ -27,6 +29,9 @@ import { ReadmeModal } from './ReadmeModal';
 import { AboutModal } from './AboutModal';
 
 export type EntryMode = 'join-lookup' | 'join-auth' | 'create';
+
+const ENTRY_TAGLINE = 'Be quiet, be safe';
+let entryIntroPlayed = false;
 
 interface EntryViewProps {
   initialReadmeAcknowledged?: boolean;
@@ -52,6 +57,17 @@ interface EntryViewProps {
     rememberSession: boolean;
     key?: CryptoKey;
   }) => void;
+  onJoinedDirect?: (data: {
+    server: ServerConfig;
+    room: PublicRoomRecord;
+    roomTitle: string;
+    nick: string;
+    sessionId: string;
+    memberToken: string;
+    fingerprint: string;
+    rememberSession: boolean;
+    key: CryptoKey;
+  }) => void;
   onRoomCreated: (data: {
     server: ServerConfig;
     room: PublicRoomRecord;
@@ -75,12 +91,62 @@ export function EntryView({
   onCancel,
   onOpenExistingRoom,
   onJoinedPending,
+  onJoinedDirect,
   onRoomCreated,
 }: EntryViewProps) {
   const [mode, setMode] = useState<EntryMode>('join-lookup');
   const [hasReadReadme, setHasReadReadme] = useState(initialReadmeAcknowledged);
   const [readmeOpen, setReadmeOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+
+  const [introPhase, setIntroPhase] = useState<'typing' | 'hold' | 'done'>(() => {
+    if (hasOpenRooms || entryIntroPlayed) return 'done';
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      entryIntroPlayed = true;
+      return 'done';
+    }
+    return 'typing';
+  });
+  const [typedCount, setTypedCount] = useState(() =>
+    hasOpenRooms || entryIntroPlayed ? ENTRY_TAGLINE.length : 0
+  );
+
+  useEffect(() => {
+    if (introPhase === 'done') return;
+
+    if (introPhase === 'typing') {
+      if (typedCount >= ENTRY_TAGLINE.length) {
+        setIntroPhase('hold');
+        return;
+      }
+      const nextChar = ENTRY_TAGLINE[typedCount];
+      const delay = nextChar === ',' ? 170 : nextChar === ' ' ? 95 : 68;
+      const timer = window.setTimeout(() => {
+        setTypedCount((c) => c + 1);
+      }, delay);
+      return () => window.clearTimeout(timer);
+    }
+
+    const holdTimer = window.setTimeout(() => {
+      entryIntroPlayed = true;
+      setIntroPhase('done');
+    }, 480);
+    return () => window.clearTimeout(holdTimer);
+  }, [introPhase, typedCount]);
+
+  useEffect(() => {
+    if (introPhase === 'done') return;
+    const skip = () => {
+      entryIntroPlayed = true;
+      setTypedCount(ENTRY_TAGLINE.length);
+      setIntroPhase('done');
+    };
+    window.addEventListener('keydown', skip, { once: true });
+    return () => window.removeEventListener('keydown', skip);
+  }, [introPhase]);
 
   // Join flow state (Group ID -> Nick + Password/Public + Optional Note -> Admin Approval)
   const [joinRoomId, setJoinRoomId] = useState('');
@@ -95,6 +161,8 @@ export function EntryView({
   const [createRoomId, setCreateRoomId] = useState(() => generateRoomId());
   const [createTitle, setCreateTitle] = useState('');
   const [createIsPublic, setCreateIsPublic] = useState(false);
+  const [createRequireApproval, setCreateRequireApproval] = useState(true);
+  const [approvalInfoOpen, setApprovalInfoOpen] = useState(false);
   const [createPassword, setCreatePassword] = useState('');
   const [createPasswordConfirm, setCreatePasswordConfirm] = useState('');
   const [createNick, setCreateNick] = useState('');
@@ -220,17 +288,44 @@ export function EntryView({
       const memberToken = randomToken(32);
 
       if (isPublicRoom) {
-        const keyPair = await generateJoinKeyPair();
-        const { request, room } = await submitJoinRequest(foundServer, {
-          roomId: foundRoom.id,
-          sessionId,
-          nick: nickCheck.cleaned,
-          memberToken,
-          note: cleanedNote,
-          requesterPubkey: keyPair.publicKeyJwk,
-        });
+        const needsApproval = foundRoom.requireApproval !== false;
+        const keyPair = needsApproval ? await generateJoinKeyPair() : null;
+        const { request, room, autoApproved, publicKeyEnvelope } = await submitJoinRequest(
+          foundServer,
+          {
+            roomId: foundRoom.id,
+            sessionId,
+            nick: nickCheck.cleaned,
+            memberToken,
+            note: needsApproval ? cleanedNote : '',
+            requesterPubkey: keyPair?.publicKeyJwk,
+          }
+        );
 
         setLockedUntilMs(null);
+        if (autoApproved && publicKeyEnvelope && onJoinedDirect) {
+          const parsed = await parsePublicKeyEnvelope(publicKeyEnvelope, rememberSession);
+          let decryptedTitle = parsed.roomTitle || `Group ${formatRoomId(room.id)}`;
+          try {
+            if (room.titleCiphertext && room.titleIv) {
+              decryptedTitle = await decryptText(parsed.key, room.titleCiphertext, room.titleIv);
+            }
+          } catch {
+            // Fallback title
+          }
+          onJoinedDirect({
+            server: foundServer,
+            room,
+            roomTitle: decryptedTitle,
+            nick: nickCheck.cleaned,
+            sessionId,
+            memberToken,
+            fingerprint: parsed.fingerprint,
+            rememberSession,
+            key: parsed.key,
+          });
+          return;
+        }
         onJoinedPending({
           server: foundServer,
           room,
@@ -239,7 +334,7 @@ export function EntryView({
           nick: nickCheck.cleaned,
           note: cleanedNote || undefined,
           isPublicJoin: true,
-          requesterPrivateKeyJwk: keyPair.privateKeyJwk,
+          requesterPrivateKeyJwk: keyPair?.privateKeyJwk,
           sessionId,
           memberToken,
           fingerprint: 'Pending',
@@ -253,13 +348,13 @@ export function EntryView({
         extractable: rememberSession,
       });
 
-      const { request, room } = await submitJoinRequest(foundServer, {
+      const { request, room, autoApproved } = await submitJoinRequest(foundServer, {
         roomId: foundRoom.id,
         sessionId,
         nick: nickCheck.cleaned,
         memberToken,
         passwordVerifier: derived.passwordVerifier,
-        note: cleanedNote,
+        note: foundRoom.requireApproval === false ? '' : cleanedNote,
       });
 
       let decryptedTitle = `Group ${formatRoomId(room.id)}`;
@@ -270,6 +365,20 @@ export function EntryView({
       }
 
       setLockedUntilMs(null);
+      if (autoApproved && onJoinedDirect) {
+        onJoinedDirect({
+          server: foundServer,
+          room,
+          roomTitle: decryptedTitle,
+          nick: nickCheck.cleaned,
+          sessionId,
+          memberToken,
+          fingerprint: derived.fingerprint,
+          rememberSession,
+          key: derived.key,
+        });
+        return;
+      }
       onJoinedPending({
         server: foundServer,
         room,
@@ -349,6 +458,14 @@ export function EntryView({
       const memberToken = randomToken(32);
       const adminSessionId = randomSessionId();
 
+      const publicKeyEnvelope =
+        createIsPublic && !createRequireApproval
+          ? await serializePublicKeyEnvelope(derived.key, {
+              fingerprint: derived.fingerprint,
+              roomTitle: titlePlain,
+            })
+          : undefined;
+
       const room = await createRoom(resolved.config, {
         id: idCheck.cleaned,
         titleCiphertext: encryptedTitle.ciphertext,
@@ -360,6 +477,8 @@ export function EntryView({
         adminSessionId,
         adminNick: nickCheck.cleaned,
         isPublic: createIsPublic,
+        requireApproval: createRequireApproval,
+        publicKeyEnvelope,
       });
 
       onRoomCreated({
@@ -422,22 +541,61 @@ export function EntryView({
           )}
         </div>
 
-        {onOpenAppearance && (
+        {!hasOpenRooms && onOpenAppearance && (
           <button
             type="button"
             onClick={onOpenAppearance}
-            aria-label="Open appearance settings"
-            title="Theme & font"
+            aria-label="Open settings"
+            title="Settings"
             className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-[var(--q-border)] bg-[var(--q-surface)]/85 text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] transition-colors shrink-0"
           >
-            <Palette className="w-3.5 h-3.5" aria-hidden="true" />
+            <Settings className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
         )}
       </header>
 
-      {/* Compact centered entry window */}
-      <main className="relative z-10 flex-1 flex flex-col items-center justify-center py-6">
-        <div className="w-full max-w-[376px]">
+      {/* Compact centered entry window shifted slightly lower under the tagline */}
+      <main
+        onClick={() => {
+          if (introPhase !== 'done') {
+            entryIntroPlayed = true;
+            setTypedCount(ENTRY_TAGLINE.length);
+            setIntroPhase('done');
+          }
+        }}
+        className="relative z-10 flex-1 flex flex-col items-center justify-center pt-10 sm:pt-14 pb-6"
+      >
+        <h1
+          aria-label={ENTRY_TAGLINE}
+          className={`mb-6 sm:mb-7 text-[26px] sm:text-[34px] leading-tight font-semibold tracking-[-0.025em] text-[var(--q-ink)] text-center select-none transition-transform duration-700 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+            introPhase === 'done'
+              ? 'translate-y-0'
+              : 'translate-y-[108px] sm:translate-y-[128px]'
+          }`}
+        >
+          {introPhase === 'done' ? (
+            ENTRY_TAGLINE
+          ) : (
+            <span className="relative inline-block">
+              <span className="invisible" aria-hidden="true">
+                {ENTRY_TAGLINE}
+              </span>
+              <span className="absolute left-0 top-0 whitespace-nowrap">
+                {ENTRY_TAGLINE.slice(0, typedCount)}
+                <span className="q-typing-cursor" aria-hidden="true" />
+              </span>
+            </span>
+          )}
+        </h1>
+
+        <div
+          className={`w-full max-w-[376px] transition-[opacity,transform] duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+            introPhase === 'done'
+              ? 'opacity-100 translate-y-0'
+              : 'opacity-0 translate-y-4 pointer-events-none'
+          }`}
+          aria-hidden={introPhase !== 'done'}
+        >
           <section
             aria-label="Group entry"
             className="q-entry-glass rounded-xl border p-5 space-y-4"
@@ -566,8 +724,12 @@ export function EntryView({
                       </p>
                       <p className="text-[11px] text-[var(--q-ink-muted)]">
                         {foundRoom.isPublic
-                          ? 'Public · No password required'
-                          : 'Private · Password required'}
+                          ? foundRoom.requireApproval === false
+                            ? 'Public · Instant entry'
+                            : 'Public · No password required'
+                          : foundRoom.requireApproval === false
+                            ? 'Private · Password · Instant entry'
+                            : 'Private · Password required'}
                       </p>
                     </div>
                     <button
@@ -639,29 +801,31 @@ export function EntryView({
                       </div>
                     )}
 
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="join-note"
-                          className="text-xs font-medium text-[var(--q-ink-secondary)]"
-                        >
-                          Note <span className="text-[var(--q-ink-muted)] font-normal">(optional)</span>
-                        </label>
-                        <span className="text-[11px] font-mono tabular-nums text-[var(--q-ink-muted)]">
-                          {joinNote.length}/{MAX_JOIN_NOTE_LENGTH}
-                        </span>
+                    {foundRoom.requireApproval !== false && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="join-note"
+                            className="text-xs font-medium text-[var(--q-ink-secondary)]"
+                          >
+                            Note <span className="text-[var(--q-ink-muted)] font-normal">(optional)</span>
+                          </label>
+                          <span className="text-[11px] font-mono tabular-nums text-[var(--q-ink-muted)]">
+                            {joinNote.length}/{MAX_JOIN_NOTE_LENGTH}
+                          </span>
+                        </div>
+                        <textarea
+                          id="join-note"
+                          rows={2}
+                          disabled={!hasReadReadme}
+                          maxLength={MAX_JOIN_NOTE_LENGTH}
+                          value={joinNote}
+                          onChange={(e) => setJoinNote(e.target.value)}
+                          placeholder="Short note for the admin"
+                          className="q-entry-input w-full px-3 py-2 rounded-lg border border-[var(--q-border)] text-sm leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:border-[var(--q-border-strong)] focus:outline-none disabled:cursor-not-allowed transition-colors resize-none"
+                        />
                       </div>
-                      <textarea
-                        id="join-note"
-                        rows={2}
-                        disabled={!hasReadReadme}
-                        maxLength={MAX_JOIN_NOTE_LENGTH}
-                        value={joinNote}
-                        onChange={(e) => setJoinNote(e.target.value)}
-                        placeholder="Short note for the admin"
-                        className="q-entry-input w-full px-3 py-2 rounded-lg border border-[var(--q-border)] text-sm leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:border-[var(--q-border-strong)] focus:outline-none disabled:cursor-not-allowed transition-colors resize-none"
-                      />
-                    </div>
+                    )}
 
                     <label className="flex items-center gap-2 pt-0.5 text-xs text-[var(--q-ink-secondary)] cursor-pointer select-none">
                       <input
@@ -696,8 +860,12 @@ export function EntryView({
                       {isLockedOut
                         ? `Locked (${formatLockout(lockoutRemainingMs)})`
                         : busy
-                          ? 'Sending...'
-                          : 'Request to join'}
+                          ? foundRoom.requireApproval === false
+                            ? 'Joining...'
+                            : 'Sending...'
+                          : foundRoom.requireApproval === false
+                            ? 'Join group'
+                            : 'Request to join'}
                     </button>
                   </form>
                 </div>
@@ -765,7 +933,7 @@ export function EntryView({
                         htmlFor="create-title"
                         className="block text-xs font-medium text-[var(--q-ink-secondary)]"
                       >
-                        Name
+                        Group name
                       </label>
                       <input
                         id="create-title"
@@ -821,9 +989,64 @@ export function EntryView({
                     </div>
                   </div>
 
+                  {/* Approval system toggle with info tooltip */}
+                  <div className="space-y-2 rounded-lg border border-[var(--q-border)] bg-[var(--q-canvas)]/70 px-3 py-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-medium text-[var(--q-ink)]">
+                          Approval system
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!hasReadReadme}
+                          onClick={() => setApprovalInfoOpen((v) => !v)}
+                          aria-expanded={approvalInfoOpen}
+                          aria-label="What is the approval system?"
+                          title="What is the approval system?"
+                          className={`p-0.5 rounded-full transition-colors shrink-0 ${
+                            approvalInfoOpen
+                              ? 'text-[var(--q-ink)]'
+                              : 'text-[var(--q-ink-muted)] hover:text-[var(--q-ink)]'
+                          }`}
+                        >
+                          <Info className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={createRequireApproval}
+                        disabled={!hasReadReadme}
+                        onClick={() => setCreateRequireApproval((v) => !v)}
+                        className={`relative inline-flex h-5 w-9 items-center rounded-full border transition-colors shrink-0 disabled:cursor-not-allowed ${
+                          createRequireApproval
+                            ? 'bg-[var(--q-accent)] border-[var(--q-accent)]'
+                            : 'bg-[var(--q-elevated)] border-[var(--q-border-strong)]'
+                        }`}
+                      >
+                        <span className="sr-only">Toggle approval system</span>
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                            createRequireApproval
+                              ? 'translate-x-[18px] bg-[var(--q-accent-text)]'
+                              : 'translate-x-[2px] bg-[var(--q-ink-secondary)]'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                    {approvalInfoOpen && (
+                      <p className="text-[11px] leading-relaxed text-[var(--q-ink-secondary)] border-t border-[var(--q-border)] pt-2">
+                        <strong className="font-semibold text-[var(--q-ink)]">On:</strong> new members wait until an admin approves their request.{' '}
+                        <strong className="font-semibold text-[var(--q-ink)]">Off:</strong> anyone who meets the access rule (password for private, or Group ID for public) joins instantly without waiting. You can change this anytime in Group settings.
+                      </p>
+                    )}
+                  </div>
+
                   {createIsPublic ? (
                     <p className="text-[11px] leading-relaxed text-[var(--q-ink-muted)]">
-                      No password. Members request entry and you approve them.
+                      {createRequireApproval
+                        ? 'No password. Members request entry and you approve them.'
+                        : 'No password and no approval wait. Anyone with the 10-digit ID joins instantly.'}
                     </p>
                   ) : (
                     <div className="space-y-2.5">

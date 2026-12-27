@@ -11,6 +11,7 @@ export interface RoomSettings {
   allowFiles: boolean;
   allowJoins: boolean;
   isPublic: boolean; // if true, users can request to join with just a nickname and optional note
+  requireApproval: boolean; // if false, valid joiners enter immediately without waiting for admin approval
   slowModeSeconds: number; // 0..60 seconds minimum gap between messages
   maxMsgsPerWindow: number; // max messages per 10 seconds per member (2..20)
   passwordVersion: number; // increments when admin rotates room password
@@ -21,6 +22,7 @@ export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
   allowFiles: true,
   allowJoins: true,
   isPublic: false,
+  requireApproval: true,
   slowModeSeconds: 1,
   maxMsgsPerWindow: 6,
   passwordVersion: 1,
@@ -32,6 +34,7 @@ export interface RoomLookupRecord {
   createdAt: string;
   allowJoins?: boolean;
   isPublic?: boolean;
+  requireApproval?: boolean;
   passwordVersion?: number;
 }
 

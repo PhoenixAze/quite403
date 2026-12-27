@@ -38,6 +38,8 @@ create table if not exists public.rooms (
   allow_files boolean not null default true,
   allow_joins boolean not null default true,
   is_public boolean not null default false,
+  require_approval boolean not null default true,
+  public_key_envelope text check (public_key_envelope is null or char_length(public_key_envelope) <= 2048),
   slow_mode_seconds integer not null default 1 check (slow_mode_seconds between 0 and 60),
   max_msgs_per_window integer not null default 6 check (max_msgs_per_window between 2 and 20),
   password_version integer not null default 1 check (password_version >= 1),
@@ -49,6 +51,8 @@ alter table public.rooms add column if not exists max_file_mb integer not null d
 alter table public.rooms add column if not exists allow_files boolean not null default true;
 alter table public.rooms add column if not exists allow_joins boolean not null default true;
 alter table public.rooms add column if not exists is_public boolean not null default false;
+alter table public.rooms add column if not exists require_approval boolean not null default true;
+alter table public.rooms add column if not exists public_key_envelope text;
 alter table public.rooms add column if not exists slow_mode_seconds integer not null default 1;
 alter table public.rooms add column if not exists max_msgs_per_window integer not null default 6;
 alter table public.rooms add column if not exists password_version integer not null default 1;
@@ -261,6 +265,7 @@ as $$
         'allow_files', p_room.allow_files,
         'allow_joins', p_room.allow_joins,
         'is_public', p_room.is_public,
+        'require_approval', p_room.require_approval,
         'slow_mode_seconds', p_room.slow_mode_seconds,
         'max_msgs_per_window', p_room.max_msgs_per_window,
         'password_version', p_room.password_version
@@ -279,6 +284,7 @@ as $$
         'allow_files', p_room.allow_files,
         'allow_joins', p_room.allow_joins,
         'is_public', p_room.is_public,
+        'require_approval', p_room.require_approval,
         'slow_mode_seconds', p_room.slow_mode_seconds,
         'max_msgs_per_window', p_room.max_msgs_per_window,
         'password_version', p_room.password_version
@@ -318,6 +324,7 @@ begin
     'created_at', v_room.created_at,
     'allow_joins', v_room.allow_joins,
     'is_public', v_room.is_public,
+    'require_approval', v_room.require_approval,
     'password_version', v_room.password_version
   );
 end;
@@ -358,7 +365,9 @@ create or replace function public.sessiz_create_room(
   p_member_token_hash text,
   p_admin_session_id text,
   p_admin_nick text,
-  p_is_public boolean default false
+  p_is_public boolean default false,
+  p_require_approval boolean default true,
+  p_public_key_envelope text default null
 )
 returns jsonb
 language plpgsql
@@ -367,6 +376,9 @@ set search_path = public
 as $$
 declare
   v_nick text := regexp_replace(btrim(coalesce(p_admin_nick, '')), '\s+', ' ', 'g');
+  v_is_public boolean := coalesce(p_is_public, false);
+  v_require_approval boolean := coalesce(p_require_approval, true);
+  v_envelope text := null;
   v_room public.rooms%rowtype;
 begin
   if p_id is null or p_id !~ '^\d{10}$' then
@@ -380,12 +392,18 @@ begin
      or p_member_token_hash !~ '^[0-9a-f]{64}$' then
     raise exception 'Invalid cryptographic hash format';
   end if;
+  if v_is_public and not v_require_approval then
+    if p_public_key_envelope is null or char_length(p_public_key_envelope) < 20 or char_length(p_public_key_envelope) > 2048 then
+      raise exception 'Public instant-join room key envelope is required';
+    end if;
+    v_envelope := p_public_key_envelope;
+  end if;
 
   insert into public.rooms (
-    id, title_ciphertext, title_iv, salt, password_verifier, admin_token_hash, admin_session_id, is_public
+    id, title_ciphertext, title_iv, salt, password_verifier, admin_token_hash, admin_session_id, is_public, require_approval, public_key_envelope
   )
   values (
-    p_id, p_title_ciphertext, p_title_iv, p_salt, p_password_verifier, p_admin_token_hash, p_admin_session_id, coalesce(p_is_public, false)
+    p_id, p_title_ciphertext, p_title_iv, p_salt, p_password_verifier, p_admin_token_hash, p_admin_session_id, v_is_public, v_require_approval, v_envelope
   )
   returning * into v_room;
 
@@ -453,7 +471,7 @@ begin
     if not v_room.is_public then
       return jsonb_build_object('ok', false, 'error_code', 'password_required', 'message', 'This group requires a password to join.');
     end if;
-    if p_requester_pubkey is null or char_length(p_requester_pubkey) < 20 or char_length(p_requester_pubkey) > 1024 then
+    if v_room.require_approval and (p_requester_pubkey is null or char_length(p_requester_pubkey) < 20 or char_length(p_requester_pubkey) > 1024) then
       return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'A valid public key is required to request entry to a public group.');
     end if;
   else
@@ -573,6 +591,44 @@ begin
     );
   end if;
 
+  if not v_room.require_approval then
+    if exists (
+      select 1 from public.members
+      where room_id = p_room_id and session_id = p_session_id
+    ) then
+      return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'This session ID is already active in the group. Please try again.');
+    end if;
+
+    select count(*) into v_pending_count from public.members where room_id = p_room_id;
+    if v_pending_count >= 100 then
+      return jsonb_build_object('ok', false, 'error_code', 'too_many_requests', 'message', 'Group member limit (100) reached.');
+    end if;
+    if v_is_public_join and v_room.public_key_envelope is null then
+      return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'This public group needs an admin to update its settings before instant join is ready.');
+    end if;
+
+    insert into public.members (room_id, session_id, nick, role, token_hash)
+    values (p_room_id, p_session_id, v_nick, 'member', p_token_hash);
+
+    return jsonb_build_object(
+      'ok', true,
+      'auto_approved', true,
+      'public_key_envelope', case when v_is_public_join then v_room.public_key_envelope else null end,
+      'request', jsonb_build_object(
+        'id', gen_random_uuid(),
+        'room_id', p_room_id,
+        'session_id', p_session_id,
+        'nick', v_nick,
+        'note', v_note,
+        'is_public_join', v_is_public_join,
+        'status', 'approved',
+        'created_at', now(),
+        'expires_at', now() + interval '24 hours'
+      ),
+      'room', public._sessiz_room_json(v_room, false)
+    );
+  end if;
+
   delete from public.join_requests
   where room_id = p_room_id and (expires_at <= now() or session_id = p_session_id);
 
@@ -596,6 +652,7 @@ begin
 
   return jsonb_build_object(
     'ok', true,
+    'auto_approved', false,
     'request', jsonb_build_object(
       'id', v_req.id,
       'room_id', v_req.room_id,
@@ -989,7 +1046,9 @@ create or replace function public.sessiz_update_room_settings(
   p_max_msgs_per_window integer default null,
   p_title_ciphertext text default null,
   p_title_iv text default null,
-  p_is_public boolean default null
+  p_is_public boolean default null,
+  p_require_approval boolean default null,
+  p_public_key_envelope text default null
 )
 returns jsonb
 language plpgsql
@@ -998,26 +1057,46 @@ set search_path = public, extensions
 as $$
 declare
   v_room public.rooms%rowtype;
+  v_next_public boolean;
+  v_next_approval boolean;
+  v_next_envelope text;
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_admin_token, '')) then
     raise exception 'Only group admins can update settings';
+  end if;
+
+  select * into v_room from public.rooms where id = p_room_id;
+  if not found then
+    raise exception 'Group not found';
+  end if;
+
+  v_next_public := coalesce(p_is_public, v_room.is_public);
+  v_next_approval := coalesce(p_require_approval, v_room.require_approval);
+  if v_next_public and not v_next_approval then
+    if p_public_key_envelope is not null and char_length(p_public_key_envelope) >= 20 and char_length(p_public_key_envelope) <= 2048 then
+      v_next_envelope := p_public_key_envelope;
+    elsif v_room.public_key_envelope is not null then
+      v_next_envelope := v_room.public_key_envelope;
+    else
+      raise exception 'Public instant-join room key envelope is required';
+    end if;
+  else
+    v_next_envelope := null;
   end if;
 
   update public.rooms set
     max_file_mb = case when p_max_file_mb is not null then least(100, greatest(1, p_max_file_mb)) else max_file_mb end,
     allow_files = coalesce(p_allow_files, allow_files),
     allow_joins = coalesce(p_allow_joins, allow_joins),
-    is_public = coalesce(p_is_public, is_public),
+    is_public = v_next_public,
+    require_approval = v_next_approval,
+    public_key_envelope = v_next_envelope,
     slow_mode_seconds = case when p_slow_mode_seconds is not null then least(60, greatest(0, p_slow_mode_seconds)) else slow_mode_seconds end,
     max_msgs_per_window = case when p_max_msgs_per_window is not null then least(20, greatest(2, p_max_msgs_per_window)) else max_msgs_per_window end,
     title_ciphertext = coalesce(nullif(p_title_ciphertext, ''), title_ciphertext),
     title_iv = coalesce(nullif(p_title_iv, ''), title_iv)
   where id = p_room_id
   returning * into v_room;
-
-  if not found then
-    raise exception 'Group not found';
-  end if;
 
   return public._sessiz_room_json(v_room, false);
 end;
@@ -1031,7 +1110,8 @@ create or replace function public.sessiz_rotate_password(
   p_password_verifier text,
   p_title_ciphertext text,
   p_title_iv text,
-  p_clear_messages boolean default false
+  p_clear_messages boolean default false,
+  p_public_key_envelope text default null
 )
 returns jsonb
 language plpgsql
@@ -1054,6 +1134,11 @@ begin
     password_verifier = p_password_verifier,
     title_ciphertext = p_title_ciphertext,
     title_iv = p_title_iv,
+    public_key_envelope = case
+      when is_public and not require_approval and p_public_key_envelope is not null and char_length(p_public_key_envelope) between 20 and 2048
+        then p_public_key_envelope
+      else null
+    end,
     password_version = password_version + 1
   where id = p_room_id
   returning * into v_room;
@@ -1595,13 +1680,16 @@ $$;
 
 -- Permissions (RPC functions only)
 drop function if exists public.sessiz_create_room(text, text, text, text, text, text, text, text, text);
+drop function if exists public.sessiz_create_room(text, text, text, text, text, text, text, text, text, boolean);
 drop function if exists public.sessiz_submit_join_request(text, text, text, text, text);
 drop function if exists public.sessiz_submit_join_request(text, text, text, text, text, text);
 drop function if exists public.sessiz_decide_join_request(text, uuid, text, text);
 drop function if exists public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text);
+drop function if exists public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text, boolean);
+drop function if exists public.sessiz_rotate_password(text, text, text, text, text, text, boolean);
 grant execute on function public.sessiz_lookup_room(text) to anon, authenticated;
 grant execute on function public.sessiz_get_room_state(text, text) to anon, authenticated;
-grant execute on function public.sessiz_create_room(text, text, text, text, text, text, text, text, text, boolean) to anon, authenticated;
+grant execute on function public.sessiz_create_room(text, text, text, text, text, text, text, text, text, boolean, boolean, text) to anon, authenticated;
 grant execute on function public.sessiz_submit_join_request(text, text, text, text, text, text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_verify_room_password(text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_check_join_request(text, uuid, text) to anon, authenticated;
@@ -1613,8 +1701,8 @@ grant execute on function public.sessiz_set_member_role(text, text, text, text) 
 grant execute on function public.sessiz_mute_member(text, text, integer, text) to anon, authenticated;
 grant execute on function public.sessiz_remove_member(text, text, text) to anon, authenticated;
 grant execute on function public.sessiz_leave_room(text, text) to anon, authenticated;
-grant execute on function public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text, boolean) to anon, authenticated;
-grant execute on function public.sessiz_rotate_password(text, text, text, text, text, text, boolean) to anon, authenticated;
+grant execute on function public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text, boolean, boolean, text) to anon, authenticated;
+grant execute on function public.sessiz_rotate_password(text, text, text, text, text, text, boolean, text) to anon, authenticated;
 grant execute on function public.sessiz_clear_messages(text, text) to anon, authenticated;
 grant execute on function public.sessiz_reset_lockouts(text, text) to anon, authenticated;
 grant execute on function public.sessiz_list_messages(text, text) to anon, authenticated;

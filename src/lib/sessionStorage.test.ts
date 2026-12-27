@@ -254,6 +254,7 @@ test('savePendingSession and restoreSavedSession support public join requests wi
         allowFiles: true,
         allowJoins: true,
         isPublic: true,
+        requireApproval: true,
         slowModeSeconds: 1,
         maxMsgsPerWindow: 6,
         passwordVersion: 1,

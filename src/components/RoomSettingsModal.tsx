@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Eye,
   EyeOff,
+  Info,
   KeyRound,
   Lock,
   RefreshCw,
@@ -36,6 +37,7 @@ interface RoomSettingsModalProps {
     allowFiles: boolean;
     allowJoins: boolean;
     isPublic: boolean;
+    requireApproval: boolean;
     unlockPassword?: string;
     slowModeSeconds: number;
     maxMsgsPerWindow: number;
@@ -67,6 +69,8 @@ export function RoomSettingsModal({
   const [allowFiles, setAllowFiles] = useState(settings.allowFiles);
   const [allowJoins, setAllowJoins] = useState(settings.allowJoins);
   const [isPublic, setIsPublic] = useState(settings.isPublic);
+  const [requireApproval, setRequireApproval] = useState(settings.requireApproval !== false);
+  const [approvalInfoOpen, setApprovalInfoOpen] = useState(false);
   const [unlockPassword, setUnlockPassword] = useState('');
   const [slowModeSeconds, setSlowModeSeconds] = useState(settings.slowModeSeconds);
   const [maxMsgsPerWindow, setMaxMsgsPerWindow] = useState(settings.maxMsgsPerWindow);
@@ -94,6 +98,8 @@ export function RoomSettingsModal({
     setAllowFiles(settings.allowFiles);
     setAllowJoins(settings.allowJoins);
     setIsPublic(settings.isPublic);
+    setRequireApproval(settings.requireApproval !== false);
+    setApprovalInfoOpen(false);
     setUnlockPassword('');
     setSlowModeSeconds(settings.slowModeSeconds);
     setMaxMsgsPerWindow(settings.maxMsgsPerWindow);
@@ -140,6 +146,7 @@ export function RoomSettingsModal({
         allowFiles,
         allowJoins,
         isPublic,
+        requireApproval,
         unlockPassword: needsKeyUnlock ? unlockPassword : undefined,
         slowModeSeconds,
         maxMsgsPerWindow,
@@ -418,7 +425,9 @@ export function RoomSettingsModal({
                   <div>
                     <p className="text-sm text-[#ededef]">Public group (no password required)</p>
                     <p className="text-xs text-[#6c6c76]">
-                      Anyone with the 10-digit ID can request to join using just a nickname and note. You still approve every request.
+                      {requireApproval
+                        ? 'Anyone with the 10-digit ID can request to join using just a nickname and note. You still approve every request.'
+                        : 'Anyone with the 10-digit ID can join instantly with just a nickname.'}
                     </p>
                   </div>
                   <input
@@ -428,6 +437,46 @@ export function RoomSettingsModal({
                     className="w-4 h-4 accent-[#ededef] shrink-0"
                   />
                 </label>
+
+                <div className="pt-2 border-t border-[#1a1a20] space-y-2">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-sm text-[#ededef]">Approval system</p>
+                        <button
+                          type="button"
+                          onClick={() => setApprovalInfoOpen((v) => !v)}
+                          aria-expanded={approvalInfoOpen}
+                          aria-label="What is the approval system?"
+                          title="What is the approval system?"
+                          className={`p-0.5 rounded-full transition-colors ${
+                            approvalInfoOpen ? 'text-[#ededef]' : 'text-[#6c6c76] hover:text-[#ededef]'
+                          }`}
+                        >
+                          <Info className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <p className="text-xs text-[#6c6c76]">
+                        {requireApproval
+                          ? 'New members wait for admin approval before entering.'
+                          : 'New members enter immediately without waiting for approval.'}
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      aria-label="Enable approval system"
+                      checked={requireApproval}
+                      onChange={(e) => setRequireApproval(e.target.checked)}
+                      className="w-4 h-4 accent-[#ededef] shrink-0"
+                    />
+                  </div>
+                  {approvalInfoOpen && (
+                    <p className="text-xs leading-relaxed text-[#9a9aa4] rounded-md border border-[#26262e] bg-[#0c0c0e] px-3 py-2">
+                      <span className="text-[#ededef] font-medium">On:</span> every new entrant waits in the waiting room until an admin approves them.{' '}
+                      <span className="text-[#ededef] font-medium">Off:</span> anyone who meets the access rule (password for private, or Group ID for public) enters the chat instantly.
+                    </p>
+                  )}
+                </div>
 
                 {isPublic && !keyExtractable && (
                   <div className="space-y-1.5 rounded-md border border-[#3a3326] bg-[#181510] p-3">

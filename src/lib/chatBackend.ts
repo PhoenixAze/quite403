@@ -186,6 +186,7 @@ function mapRoomSettings(raw: unknown): RoomSettings {
     allowFiles: typeof s.allowFiles === 'boolean' ? s.allowFiles : typeof s.allow_files === 'boolean' ? s.allow_files : DEFAULT_ROOM_SETTINGS.allowFiles,
     allowJoins: typeof s.allowJoins === 'boolean' ? s.allowJoins : typeof s.allow_joins === 'boolean' ? s.allow_joins : DEFAULT_ROOM_SETTINGS.allowJoins,
     isPublic: typeof s.isPublic === 'boolean' ? s.isPublic : typeof s.is_public === 'boolean' ? s.is_public : DEFAULT_ROOM_SETTINGS.isPublic,
+    requireApproval: typeof s.requireApproval === 'boolean' ? s.requireApproval : typeof s.require_approval === 'boolean' ? s.require_approval : DEFAULT_ROOM_SETTINGS.requireApproval,
     slowModeSeconds: typeof s.slowModeSeconds === 'number' ? s.slowModeSeconds : typeof s.slow_mode_seconds === 'number' ? s.slow_mode_seconds : DEFAULT_ROOM_SETTINGS.slowModeSeconds,
     maxMsgsPerWindow: typeof s.maxMsgsPerWindow === 'number' ? s.maxMsgsPerWindow : typeof s.max_msgs_per_window === 'number' ? s.max_msgs_per_window : DEFAULT_ROOM_SETTINGS.maxMsgsPerWindow,
     passwordVersion: typeof s.passwordVersion === 'number' ? s.passwordVersion : typeof s.password_version === 'number' ? s.password_version : DEFAULT_ROOM_SETTINGS.passwordVersion,
@@ -219,6 +220,7 @@ function mapRoomLookupRow(data: Record<string, unknown>): RoomLookupRecord {
     createdAt: String(data.created_at ?? data.createdAt),
     allowJoins: typeof data.allow_joins === 'boolean' ? data.allow_joins : typeof data.allowJoins === 'boolean' ? data.allowJoins : true,
     isPublic: typeof data.is_public === 'boolean' ? data.is_public : typeof data.isPublic === 'boolean' ? data.isPublic : false,
+    requireApproval: typeof data.require_approval === 'boolean' ? data.require_approval : typeof data.requireApproval === 'boolean' ? data.requireApproval : true,
     passwordVersion: typeof data.password_version === 'number' ? data.password_version : typeof data.passwordVersion === 'number' ? data.passwordVersion : 1,
   };
 }
@@ -369,10 +371,13 @@ export async function createRoom(
     adminSessionId: string;
     adminNick: string;
     isPublic?: boolean;
+    requireApproval?: boolean;
+    publicKeyEnvelope?: string;
   }
 ): Promise<PublicRoomRecord> {
   const adminTokenHash = await sha256Hex(params.adminToken);
   const memberTokenHash = await sha256Hex(params.memberToken);
+  const requireApproval = params.requireApproval !== false;
 
   if (config.mode === 'relay') {
     const res = await relayFetch<{ room: PublicRoomRecord }>(config.url, '/api/relay/rooms', {
@@ -388,6 +393,8 @@ export async function createRoom(
         adminSessionId: params.adminSessionId,
         adminNick: params.adminNick,
         isPublic: Boolean(params.isPublic),
+        requireApproval,
+        publicKeyEnvelope: params.publicKeyEnvelope,
       }),
     });
     return res.room;
@@ -405,6 +412,8 @@ export async function createRoom(
     p_admin_session_id: params.adminSessionId,
     p_admin_nick: params.adminNick,
     p_is_public: Boolean(params.isPublic),
+    p_require_approval: requireApproval,
+    p_public_key_envelope: params.publicKeyEnvelope ?? null,
   });
 
   if (error) {
@@ -428,7 +437,12 @@ export async function submitJoinRequest(
     note?: string;
     requesterPubkey?: string;
   }
-): Promise<{ request: JoinRequestRecord; room: PublicRoomRecord }> {
+): Promise<{
+  request: JoinRequestRecord;
+  room: PublicRoomRecord;
+  autoApproved?: boolean;
+  publicKeyEnvelope?: string;
+}> {
   const tokenHash = await sha256Hex(params.memberToken);
 
   if (config.mode === 'relay') {
@@ -461,6 +475,9 @@ export async function submitJoinRequest(
     return {
       request: data.request as JoinRequestRecord,
       room: data.room as PublicRoomRecord,
+      autoApproved: data.autoApproved === true,
+      publicKeyEnvelope:
+        typeof data.publicKeyEnvelope === 'string' ? data.publicKeyEnvelope : undefined,
     };
   }
 
@@ -497,6 +514,9 @@ export async function submitJoinRequest(
     return {
       request: mapJoinRequestRow(payload.request as Record<string, unknown>),
       room: mapRoomRow(payload.room as Record<string, unknown>),
+      autoApproved: payload.auto_approved === true,
+      publicKeyEnvelope:
+        typeof payload.public_key_envelope === 'string' ? payload.public_key_envelope : undefined,
     };
   }
   throw new Error('Unexpected response received from server. Please re-run Supabase schema.sql.');
@@ -818,6 +838,8 @@ export async function updateRoomSettings(
     allowFiles: boolean;
     allowJoins: boolean;
     isPublic: boolean;
+    requireApproval: boolean;
+    publicKeyEnvelope?: string;
     slowModeSeconds: number;
     maxMsgsPerWindow: number;
     titleCiphertext: string;
@@ -846,6 +868,8 @@ export async function updateRoomSettings(
     p_title_ciphertext: patch.titleCiphertext ?? null,
     p_title_iv: patch.titleIv ?? null,
     p_is_public: typeof patch.isPublic === 'boolean' ? patch.isPublic : null,
+    p_require_approval: typeof patch.requireApproval === 'boolean' ? patch.requireApproval : null,
+    p_public_key_envelope: patch.publicKeyEnvelope ?? null,
   });
   if (error) throw new Error(error.message);
   return mapRoomRow(data as Record<string, unknown>);
@@ -861,6 +885,7 @@ export async function rotateRoomPassword(
     titleCiphertext: string;
     titleIv: string;
     clearMessages: boolean;
+    publicKeyEnvelope?: string;
   }
 ): Promise<PublicRoomRecord> {
   if (config.mode === 'relay') {
@@ -882,6 +907,7 @@ export async function rotateRoomPassword(
     p_title_ciphertext: params.titleCiphertext,
     p_title_iv: params.titleIv,
     p_clear_messages: params.clearMessages,
+    p_public_key_envelope: params.publicKeyEnvelope ?? null,
   });
   if (error) throw new Error(error.message);
   return mapRoomRow(data as Record<string, unknown>);

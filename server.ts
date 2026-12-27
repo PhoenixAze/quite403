@@ -27,6 +27,7 @@ interface RelayRoomSettings {
   allowFiles: boolean;
   allowJoins: boolean;
   isPublic: boolean;
+  requireApproval: boolean;
   slowModeSeconds: number; // 0..60
   maxMsgsPerWindow: number; // 2..20 per 10s
   passwordVersion: number;
@@ -40,6 +41,7 @@ interface RelayRoom {
   passwordVerifier: string;
   adminTokenHash: string;
   adminSessionId: string; // founder/owner sessionId
+  publicKeyEnvelope?: string | null; // stored ONLY when isPublic === true && requireApproval === false
   createdAt: string;
   settings: RelayRoomSettings;
 }
@@ -125,6 +127,7 @@ function defaultRoomSettings(): RelayRoomSettings {
     allowFiles: true,
     allowJoins: true,
     isPublic: false,
+    requireApproval: true,
     slowModeSeconds: 1,
     maxMsgsPerWindow: 6,
     passwordVersion: 1,
@@ -150,6 +153,22 @@ function isValidEcPubkeyJson(value: unknown): value is string {
       parsed.x.length > 0 &&
       typeof parsed.y === 'string' &&
       parsed.y.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isValidPublicKeyEnvelope(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return false;
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>;
+    const keyJwk = parsed.keyJwk as Record<string, unknown> | undefined;
+    return (
+      Boolean(keyJwk) &&
+      keyJwk?.kty === 'oct' &&
+      typeof keyJwk?.k === 'string' &&
+      keyJwk.k.length >= 20
     );
   } catch {
     return false;
@@ -495,6 +514,7 @@ async function startServer() {
         createdAt: room.createdAt,
         allowJoins: room.settings.allowJoins,
         isPublic: room.settings.isPublic,
+        requireApproval: room.settings.requireApproval,
         passwordVersion: room.settings.passwordVersion,
       },
     });
@@ -513,6 +533,8 @@ async function startServer() {
       adminNick,
       memberTokenHash,
       isPublic,
+      requireApproval,
+      publicKeyEnvelope,
     } = req.body ?? {};
 
     if (rooms.size >= MAX_ROOMS) {
@@ -541,6 +563,17 @@ async function startServer() {
       return;
     }
 
+    const roomIsPublic = isPublic === true;
+    const roomRequireApproval = requireApproval !== false;
+    let storedEnvelope: string | null = null;
+    if (roomIsPublic && !roomRequireApproval) {
+      if (!isValidPublicKeyEnvelope(publicKeyEnvelope)) {
+        res.status(400).json({ error: 'Public instant-join room key envelope is required.' });
+        return;
+      }
+      storedEnvelope = publicKeyEnvelope;
+    }
+
     const now = new Date().toISOString();
     const room: RelayRoom = {
       id,
@@ -550,10 +583,12 @@ async function startServer() {
       passwordVerifier,
       adminTokenHash,
       adminSessionId,
+      publicKeyEnvelope: storedEnvelope,
       createdAt: now,
       settings: {
         ...defaultRoomSettings(),
-        isPublic: isPublic === true,
+        isPublic: roomIsPublic,
+        requireApproval: roomRequireApproval,
       },
     };
 
@@ -614,7 +649,7 @@ async function startServer() {
         });
         return;
       }
-      if (!isValidEcPubkeyJson(requesterPubkey)) {
+      if (room.settings.requireApproval && !isValidEcPubkeyJson(requesterPubkey)) {
         res.status(400).json({
           error: 'A valid public key is required to request entry to a public group.',
           code: 'invalid_input',
@@ -705,6 +740,57 @@ async function startServer() {
       return;
     }
 
+    // Instant entry when admin approval system is turned off
+    if (!room.settings.requireApproval) {
+      const roomMembers = members.get(roomId) ?? new Map<string, RelayMember>();
+      members.set(roomId, roomMembers);
+      if (roomMembers.has(sessionId)) {
+        res.status(409).json({
+          error: 'This session ID is already active in the group. Please try again.',
+          code: 'invalid_input',
+        });
+        return;
+      }
+      if (roomMembers.size >= MAX_MEMBERS_PER_ROOM) {
+        res.status(400).json({ error: 'Group member limit (100) reached.' });
+        return;
+      }
+      if (isPublicJoin && !room.publicKeyEnvelope) {
+        res.status(409).json({
+          error: 'This public group needs an admin to update its settings before instant join is ready.',
+          code: 'invalid_input',
+        });
+        return;
+      }
+      const member: RelayMember = {
+        sessionId,
+        nick: cleanedNick,
+        role: 'member',
+        joinedAt: new Date(now).toISOString(),
+        tokenHash,
+        mutedUntil: null,
+      };
+      roomMembers.set(sessionId, member);
+      broadcastRoom(roomId, 'member:joined', mapPublicMember(room, member));
+      res.status(201).json({
+        autoApproved: true,
+        publicKeyEnvelope: isPublicJoin ? room.publicKeyEnvelope ?? undefined : undefined,
+        request: {
+          id: crypto.randomUUID(),
+          roomId,
+          sessionId,
+          nick: cleanedNick,
+          note: cleanedNote,
+          isPublicJoin,
+          status: 'approved',
+          createdAt: member.joinedAt,
+          expiresAt: new Date(now + TTL_MS).toISOString(),
+        },
+        room: mapPublicRoom(room, false),
+      });
+      return;
+    }
+
     const reqMap = joinRequests.get(roomId) ?? new Map<string, RelayJoinRequest>();
     joinRequests.set(roomId, reqMap);
 
@@ -750,6 +836,7 @@ async function startServer() {
     };
     broadcastRoom(roomId, 'join_request:created', publicReq);
     res.status(201).json({
+      autoApproved: false,
       request: {
         id: request.id,
         roomId: request.roomId,
@@ -887,11 +974,28 @@ async function startServer() {
       allowFiles,
       allowJoins,
       isPublic,
+      requireApproval,
+      publicKeyEnvelope,
       slowModeSeconds,
       maxMsgsPerWindow,
       titleCiphertext,
       titleIv,
     } = req.body ?? {};
+
+    const nextIsPublic = typeof isPublic === 'boolean' ? isPublic : room.settings.isPublic;
+    const nextRequireApproval =
+      typeof requireApproval === 'boolean' ? requireApproval : room.settings.requireApproval;
+
+    if (nextIsPublic && !nextRequireApproval) {
+      if (isValidPublicKeyEnvelope(publicKeyEnvelope)) {
+        room.publicKeyEnvelope = publicKeyEnvelope;
+      } else if (!room.publicKeyEnvelope) {
+        res.status(400).json({ error: 'Public instant-join room key envelope is required.' });
+        return;
+      }
+    } else {
+      room.publicKeyEnvelope = null;
+    }
 
     if (typeof maxFileMb === 'number' && Number.isFinite(maxFileMb)) {
       room.settings.maxFileMb = Math.max(1, Math.min(100, Math.round(maxFileMb)));
@@ -904,6 +1008,9 @@ async function startServer() {
     }
     if (typeof isPublic === 'boolean') {
       room.settings.isPublic = isPublic;
+    }
+    if (typeof requireApproval === 'boolean') {
+      room.settings.requireApproval = requireApproval;
     }
     if (typeof slowModeSeconds === 'number' && Number.isFinite(slowModeSeconds)) {
       room.settings.slowModeSeconds = Math.max(0, Math.min(60, Math.round(slowModeSeconds)));
@@ -933,7 +1040,7 @@ async function startServer() {
       res.status(403).json({ error: 'Only group admins can change the password.' });
       return;
     }
-    const { salt, passwordVerifier, titleCiphertext, titleIv, clearMessages } = req.body ?? {};
+    const { salt, passwordVerifier, titleCiphertext, titleIv, clearMessages, publicKeyEnvelope } = req.body ?? {};
     if (
       !isNonEmptyString(salt, 256) ||
       !isSha256Hex(passwordVerifier) ||
@@ -949,6 +1056,11 @@ async function startServer() {
     room.titleCiphertext = titleCiphertext;
     room.titleIv = titleIv;
     room.settings.passwordVersion += 1;
+    if (room.settings.isPublic && !room.settings.requireApproval) {
+      room.publicKeyEnvelope = isValidPublicKeyEnvelope(publicKeyEnvelope) ? publicKeyEnvelope : null;
+    } else {
+      room.publicKeyEnvelope = null;
+    }
 
     // Clear lockouts since the password changed
     const prefix = `${roomId}:`;

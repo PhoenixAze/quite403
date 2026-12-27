@@ -184,6 +184,28 @@
   }
 }
 
+@keyframes q-typing-blink {
+  0%,
+  45% {
+    opacity: 1;
+  }
+  55%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.q-typing-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 0.92em;
+  margin-left: 3px;
+  vertical-align: -0.08em;
+  border-radius: 1px;
+  background-color: var(--q-ink);
+  animation: q-typing-blink 780ms ease-in-out infinite;
+}
+
 .q-ambient-layer {
   contain: strict;
 }
@@ -265,6 +287,342 @@
 .q-entry-input {
   background-color: color-mix(in srgb, var(--q-canvas) 74%, transparent);
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+/* --- Liquid Glass Chat Surface System (toggled via html[data-glass="glass" | "simple"]) --- */
+
+.q-chat-shell {
+  background-color: var(--q-canvas);
+  background-image:
+    radial-gradient(
+      ellipse 72% 52% at 14% 8%,
+      color-mix(in srgb, var(--q-accent) 9%, transparent) 0%,
+      transparent 64%
+    ),
+    radial-gradient(
+      ellipse 64% 58% at 88% 92%,
+      color-mix(in srgb, var(--q-ink-secondary) 11%, transparent) 0%,
+      transparent 68%
+    ),
+    radial-gradient(
+      ellipse 48% 42% at 72% 24%,
+      color-mix(in srgb, var(--q-border-strong) 22%, transparent) 0%,
+      transparent 72%
+    );
+}
+
+.q-glass-rail {
+  background-color: color-mix(in srgb, var(--q-rail) 76%, transparent);
+  backdrop-filter: blur(12px) saturate(130%);
+  -webkit-backdrop-filter: blur(12px) saturate(130%);
+  border-color: color-mix(in srgb, var(--q-ink) 9%, var(--q-border));
+}
+
+.q-glass-sidebar {
+  background-color: color-mix(in srgb, var(--q-surface) 72%, transparent);
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  border-color: color-mix(in srgb, var(--q-ink) 9%, var(--q-border));
+  box-shadow: inset -1px 0 0 color-mix(in srgb, var(--q-ink) 5%, transparent);
+}
+
+.q-glass-header {
+  background-color: color-mix(in srgb, var(--q-surface) 66%, transparent);
+  backdrop-filter: blur(12px) saturate(135%);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  border-color: color-mix(in srgb, var(--q-ink) 10%, var(--q-border));
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--q-ink) 5%, transparent);
+}
+
+.q-glass-composer-wrap {
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--q-canvas) 88%, transparent) 0%,
+    color-mix(in srgb, var(--q-canvas) 50%, transparent) 62%,
+    transparent 100%
+  );
+}
+
+.q-glass-composer-bar {
+  background-color: color-mix(in srgb, var(--q-elevated) 72%, transparent);
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  border-color: color-mix(in srgb, var(--q-ink) 13%, var(--q-border));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--q-ink) 14%, transparent),
+    0 10px 26px -12px rgba(0, 0, 0, 0.5);
+  transition: border-color 160ms ease;
+}
+
+.q-glass-composer-bar:focus-within {
+  border-color: color-mix(in srgb, var(--q-accent) 42%, var(--q-border-strong));
+}
+
+/* Repeating message bubbles use zero backdrop-filter for silky scrolling on low-end GPUs */
+.q-glass-bubble-other {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--q-ink) 6%, color-mix(in srgb, var(--q-other-bg) 82%, transparent)) 0%,
+    color-mix(in srgb, var(--q-other-bg) 78%, transparent) 100%
+  );
+  border-color: color-mix(in srgb, var(--q-ink) 11%, var(--q-other-border));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--q-ink) 9%, transparent),
+    0 4px 14px -10px rgba(0, 0, 0, 0.4);
+}
+
+.q-glass-bubble-self {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, white 9%, color-mix(in srgb, var(--q-self-bg) 93%, transparent)) 0%,
+    color-mix(in srgb, var(--q-self-bg) 90%, transparent) 100%
+  );
+  border-color: color-mix(in srgb, white 18%, var(--q-self-border));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 6px 16px -10px rgba(0, 0, 0, 0.42);
+}
+
+/* Lightweight translucent control surface without per-item blur layers */
+.q-glass-control {
+  background-color: color-mix(in srgb, var(--q-surface) 78%, transparent);
+  border-color: color-mix(in srgb, var(--q-ink) 10%, var(--q-border));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--q-ink) 7%, transparent);
+}
+
+.q-glass-modal {
+  background-color: color-mix(in srgb, var(--q-surface) 84%, transparent);
+  backdrop-filter: blur(16px) saturate(135%);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  border-color: color-mix(in srgb, var(--q-ink) 13%, var(--q-border-strong));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--q-ink) 12%, transparent),
+    0 24px 56px -20px rgba(0, 0, 0, 0.7);
+}
+
+.q-glass-backdrop {
+  background-color: rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+/* --- Low-cost compositor-only chat motion (transform + opacity only) --- */
+
+.q-msg-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 72px;
+  contain: layout style;
+}
+
+.q-msg-row-open {
+  content-visibility: visible;
+  contain: none;
+  position: relative;
+  z-index: 40;
+}
+
+@keyframes q-msg-in-self {
+  from {
+    opacity: 0;
+    transform: translate3d(8px, 8px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes q-msg-in-other {
+  from {
+    opacity: 0;
+    transform: translate3d(-8px, 8px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes q-reply-bar-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes q-reaction-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes q-send-launch {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  40% {
+    transform: translate3d(3px, -3px, 0) scale(0.92);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.q-msg-in-self {
+  animation: q-msg-in-self 200ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.q-msg-in-other {
+  animation: q-msg-in-other 200ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.q-reply-bar-in {
+  animation: q-reply-bar-in 160ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.q-reaction-pop {
+  animation: q-reaction-pop 160ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.q-send-icon-launch {
+  animation: q-send-launch 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.q-send-btn {
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), opacity 140ms ease, background-color 140ms ease;
+}
+
+.q-send-btn:not(:disabled):active {
+  transform: scale(0.94);
+}
+
+.q-send-btn[data-ready="true"] {
+  transform: scale(1);
+}
+
+.q-send-btn[data-ready="false"] {
+  transform: scale(0.96);
+}
+
+/* Simple flat mode when liquid glass is turned off in Settings */
+:root[data-glass="simple"] .q-chat-shell {
+  background-image: none;
+}
+
+:root[data-glass="simple"] .q-glass-rail {
+  background-color: var(--q-rail);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: var(--q-border);
+}
+
+:root[data-glass="simple"] .q-glass-sidebar {
+  background-color: var(--q-surface);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: var(--q-border);
+  box-shadow: none;
+}
+
+:root[data-glass="simple"] .q-glass-header {
+  background-color: var(--q-canvas);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: var(--q-border);
+  box-shadow: none;
+}
+
+:root[data-glass="simple"] .q-glass-composer-wrap {
+  background: var(--q-canvas);
+  border-top: 1px solid var(--q-border);
+}
+
+:root[data-glass="simple"] .q-glass-composer-bar {
+  background-color: var(--q-surface);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: var(--q-border);
+  box-shadow: none;
+}
+
+:root[data-glass="simple"] .q-glass-bubble-other {
+  background: var(--q-other-bg);
+  border-color: var(--q-other-border);
+  box-shadow: none;
+}
+
+:root[data-glass="simple"] .q-glass-bubble-self {
+  background: var(--q-self-bg);
+  border-color: var(--q-self-border);
+  box-shadow: none;
+}
+
+:root[data-glass="simple"] .q-glass-control {
+  background-color: var(--q-surface);
+  border-color: var(--q-border);
+  box-shadow: none;
+}
+
+:root[data-glass="simple"] .q-glass-modal {
+  background-color: var(--q-surface);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: var(--q-border-strong);
+  box-shadow: 0 20px 48px -18px rgba(0, 0, 0, 0.65);
+}
+
+:root[data-glass="simple"] .q-glass-backdrop {
+  background-color: rgba(0, 0, 0, 0.72);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-glass="simple"] .q-msg-in-self,
+:root[data-glass="simple"] .q-msg-in-other,
+:root[data-glass="simple"] .q-reply-bar-in,
+:root[data-glass="simple"] .q-reaction-pop {
+  animation: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .q-glass-rail,
+  .q-glass-sidebar,
+  .q-glass-header,
+  .q-glass-composer-bar,
+  .q-glass-modal,
+  .q-glass-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .q-glass-rail {
+    background-color: var(--q-rail);
+  }
+  .q-glass-sidebar,
+  .q-glass-modal,
+  .q-glass-control {
+    background-color: var(--q-surface);
+  }
+  .q-glass-header {
+    background-color: var(--q-canvas);
+  }
+  .q-glass-composer-bar {
+    background-color: var(--q-elevated);
+  }
+  .q-glass-bubble-other {
+    background: var(--q-other-bg);
+  }
+  .q-glass-bubble-self {
+    background: var(--q-self-bg);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
