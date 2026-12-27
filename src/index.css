@@ -251,19 +251,6 @@
   backface-visibility: hidden;
 }
 
-.q-ambient-pointer {
-  background: radial-gradient(
-    circle closest-side,
-    color-mix(in srgb, var(--q-accent) 14%, transparent) 0%,
-    color-mix(in srgb, var(--q-ink-secondary) 6%, transparent) 38%,
-    color-mix(in srgb, var(--q-ink-secondary) 2%, transparent) 66%,
-    transparent 100%
-  );
-  will-change: transform, opacity;
-  transition: opacity 280ms ease;
-  backface-visibility: hidden;
-}
-
 .q-entry-glass {
   background-color: color-mix(in srgb, var(--q-surface) 74%, transparent);
   backdrop-filter: blur(12px) saturate(120%);

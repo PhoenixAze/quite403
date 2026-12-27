@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowLeft, ArrowRight, Eye, EyeOff, Palette, RefreshCw } from 'lucide-react';
 import type { PublicRoomRecord, RoomLookupRecord, ServerConfig } from '../types';
 import {
@@ -81,10 +81,6 @@ export function EntryView({
   const [hasReadReadme, setHasReadReadme] = useState(initialReadmeAcknowledged);
   const [readmeOpen, setReadmeOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const pointerRef = useRef<HTMLDivElement | null>(null);
-  const pointerRafRef = useRef<number | null>(null);
-  const pointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // Join flow state (Group ID -> Nick + Password/Public + Optional Note -> Admin Approval)
   const [joinRoomId, setJoinRoomId] = useState('');
@@ -128,14 +124,6 @@ export function EntryView({
     const timer = window.setInterval(update, 1000);
     return () => window.clearInterval(timer);
   }, [lockedUntilMs]);
-
-  useEffect(() => {
-    return () => {
-      if (pointerRafRef.current !== null) {
-        window.cancelAnimationFrame(pointerRafRef.current);
-      }
-    };
-  }, []);
 
   const formatLockout = (ms: number): string => {
     const totalSeconds = Math.ceil(ms / 1000);
@@ -400,39 +388,8 @@ export function EntryView({
   const strengthLevelIndex =
     passwordStrength.level === 'strong' ? 3 : passwordStrength.level === 'medium' ? 2 : 1;
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType !== 'mouse') return;
-    const rootEl = rootRef.current;
-    const spotEl = pointerRef.current;
-    if (!rootEl || !spotEl) return;
-    const rect = rootEl.getBoundingClientRect();
-    pointerPosRef.current = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-    };
-    if (pointerRafRef.current !== null) return;
-    pointerRafRef.current = window.requestAnimationFrame(() => {
-      pointerRafRef.current = null;
-      const el = pointerRef.current;
-      if (!el) return;
-      const { x, y } = pointerPosRef.current;
-      el.style.opacity = '1';
-      el.style.transform = `translate3d(${(x - 280).toFixed(1)}px, ${(y - 280).toFixed(1)}px, 0)`;
-    });
-  };
-
-  const handlePointerLeave = () => {
-    const spotEl = pointerRef.current;
-    if (spotEl) {
-      spotEl.style.opacity = '0';
-    }
-  };
-
   return (
     <div
-      ref={rootRef}
-      onPointerMove={handlePointerMove}
-      onPointerLeave={handlePointerLeave}
       className={`relative min-h-full overflow-hidden bg-[var(--q-canvas)] text-[var(--q-ink)] flex flex-col px-4 sm:px-6 ${
         hasOpenRooms
           ? 'py-4 sm:py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]'
@@ -448,10 +405,6 @@ export function EntryView({
         <div className="q-ambient-orb-a absolute -top-52 left-1/2 -ml-[460px] w-[760px] h-[760px]" />
         <div className="q-ambient-orb-b absolute -bottom-60 right-1/2 -mr-[480px] w-[820px] h-[820px]" />
         <div className="q-ambient-orb-c absolute top-1/2 left-1/2 -ml-[360px] -mt-[360px] w-[720px] h-[720px]" />
-        <div
-          ref={pointerRef}
-          className="q-ambient-pointer absolute top-0 left-0 w-[560px] h-[560px] opacity-0"
-        />
       </div>
 
       {/* Minimal top utility row */}
