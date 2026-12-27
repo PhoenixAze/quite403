@@ -127,7 +127,16 @@ create table if not exists public.messages (
   expires_at timestamptz not null default (now() + interval '24 hours')
 );
 
-create index if not exists idx_messages_room_expires on public.messages (room_id, expires_at);
+-- Latest-page reads and per-room deletes
+create index if not exists idx_messages_room_created on public.messages (room_id, created_at desc);
+-- Replaced by idx_messages_room_created (one index less to maintain on every insert)
+drop index if exists public.idx_messages_room_expires;
+-- Batched purge looks rows up by expiry across all rooms
+create index if not exists idx_messages_expires on public.messages (expires_at);
+-- Needed by "on delete set null" when files are purged
+create index if not exists idx_messages_file on public.messages (file_id) where file_id is not null;
+create index if not exists idx_files_expires on public.encrypted_files (expires_at);
+create index if not exists idx_join_requests_expires on public.join_requests (expires_at);
 create index if not exists idx_messages_room_sender_created on public.messages (room_id, sender_session_id, created_at desc);
 create index if not exists idx_files_room_expires on public.encrypted_files (room_id, expires_at);
 create index if not exists idx_join_requests_room_status on public.join_requests (room_id, status);
@@ -438,7 +447,6 @@ declare
   v_nick text := regexp_replace(btrim(coalesce(p_nick, '')), '\s+', ' ', 'g');
   v_note text := left(btrim(coalesce(p_note, '')), 280);
   v_is_public_join boolean := (p_password_verifier is null or btrim(p_password_verifier) = '');
-  v_pending_count integer := 0;
   v_client_scope text;
   v_global_scope text := '__room_global__';
   v_client_attempt public.join_attempts%rowtype;
@@ -458,7 +466,9 @@ begin
     return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Invalid request data.');
   end if;
 
-  select * into v_room from public.rooms where id = p_room_id for update;
+  -- Serializes joins per room (attempt counters, limits) without blocking
+  -- message/member inserts, whose foreign key only needs FOR KEY SHARE.
+  select * into v_room from public.rooms where id = p_room_id for no key update;
   if not found then
     return jsonb_build_object('ok', false, 'error_code', 'not_found', 'message', 'Group not found.');
   end if;
@@ -479,7 +489,11 @@ begin
       return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Invalid request data.');
     end if;
 
-    v_client_scope := 'cli:' || left(public._sessiz_sha256_hex(coalesce(nullif(btrim(p_client_id), ''), 'default')), 24);
+    if char_length(btrim(coalesce(p_client_id, ''))) < 8 then
+      return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'Missing client ID.');
+    end if;
+
+    v_client_scope := 'cli:' || left(public._sessiz_sha256_hex(btrim(p_client_id)), 24);
 
     select * into v_client_attempt from public.join_attempts where room_id = p_room_id and scope_key = v_client_scope;
     if found and v_client_attempt.locked_until is not null and v_client_attempt.locked_until > now() then
@@ -599,8 +613,8 @@ begin
       return jsonb_build_object('ok', false, 'error_code', 'invalid_input', 'message', 'This session ID is already active in the group. Please try again.');
     end if;
 
-    select count(*) into v_pending_count from public.members where room_id = p_room_id;
-    if v_pending_count >= 100 then
+    -- True only if a 100th member exists; stops reading there
+    if exists (select 1 from public.members where room_id = p_room_id offset 99) then
       return jsonb_build_object('ok', false, 'error_code', 'too_many_requests', 'message', 'Group member limit (100) reached.');
     end if;
     if v_is_public_join and v_room.public_key_envelope is null then
@@ -629,14 +643,15 @@ begin
     );
   end if;
 
+  -- Expired rows are left to sessiz_purge_expired()
   delete from public.join_requests
-  where room_id = p_room_id and (expires_at <= now() or session_id = p_session_id);
+  where room_id = p_room_id and session_id = p_session_id;
 
-  select count(*) into v_pending_count
-  from public.join_requests
-  where room_id = p_room_id and status = 'pending' and expires_at > now();
-
-  if v_pending_count >= 50 then
+  if exists (
+    select 1 from public.join_requests
+    where room_id = p_room_id and status = 'pending' and expires_at > now()
+    offset 49
+  ) then
     return jsonb_build_object('ok', false, 'error_code', 'too_many_requests', 'message', 'This group currently has too many pending requests.');
   end if;
 
@@ -1226,16 +1241,20 @@ begin
 end;
 $$;
 
--- 17. Read encrypted messages
+-- 17. Read encrypted messages (newest page first; p_before = oldest created_at already loaded)
 create or replace function public.sessiz_list_messages(
   p_room_id text,
-  p_token text
+  p_token text,
+  p_limit integer default 50,
+  p_before timestamptz default null
 )
 returns jsonb
 language plpgsql
 security definer
 set search_path = public, extensions
 as $$
+declare
+  v_limit integer := least(100, greatest(1, coalesce(p_limit, 50)));
 begin
   if not public._sessiz_is_admin(p_room_id, coalesce(p_token, ''))
      and public._sessiz_member_session(p_room_id, coalesce(p_token, '')) is null then
@@ -1256,9 +1275,15 @@ begin
         'expires_at', m.expires_at
       ) order by m.created_at asc
     )
-    from public.messages m
-    where m.room_id = p_room_id
-      and m.expires_at > now()
+    from (
+      select *
+      from public.messages
+      where room_id = p_room_id
+        and created_at < coalesce(p_before, 'infinity'::timestamptz)
+        and expires_at > now()
+      order by created_at desc
+      limit v_limit
+    ) m
   ), '[]'::jsonb);
 end;
 $$;
@@ -1340,15 +1365,6 @@ begin
   ) then
     raise exception 'This file does not belong to the group or has expired';
   end if;
-
-  delete from public.messages where room_id = p_room_id and expires_at <= now();
-  delete from public.messages
-  where id in (
-    select id from public.messages
-    where room_id = p_room_id
-    order by created_at desc
-    offset 499
-  );
 
   insert into public.messages (
     room_id, sender_session_id, message_type, ciphertext, iv, file_id, expires_at
@@ -1556,7 +1572,9 @@ begin
 end;
 $$;
 
--- 23. Auto-purge expired items after 24 hours
+-- 23. Auto-purge expired items after 24 hours (server only, run by pg_cron)
+-- Each run removes at most 10 x 500 rows per table. A function is a single
+-- transaction, so this cap (not the loop) is what keeps locks short.
 create or replace function public.sessiz_purge_expired()
 returns jsonb
 language plpgsql
@@ -1564,29 +1582,79 @@ security definer
 set search_path = public, storage
 as $$
 declare
+  c_batch constant integer := 500;
+  c_max_batches constant integer := 10;
+  v_rows integer := 0;
   v_msg_count integer := 0;
   v_file_count integer := 0;
   v_req_count integer := 0;
+  v_file_ids uuid[];
 begin
-  delete from public.messages where expires_at <= now();
-  get diagnostics v_msg_count = row_count;
+  for i in 1..c_max_batches loop
+    delete from public.messages
+    where ctid = any (array(
+      select ctid from public.messages
+      where expires_at <= now()
+      order by expires_at
+      limit c_batch
+      for update skip locked
+    ));
+    get diagnostics v_rows = row_count;
+    v_msg_count := v_msg_count + v_rows;
+    exit when v_rows < c_batch;
+  end loop;
 
-  begin
-    delete from storage.objects
-    where bucket_id = 'sessiz-files'
-      and name in (select storage_path from public.encrypted_files where expires_at <= now());
-  exception when others then null;
-  end;
+  for i in 1..c_max_batches loop
+    v_file_ids := array(
+      select id from public.encrypted_files
+      where expires_at <= now()
+      order by expires_at
+      limit c_batch
+      for update skip locked
+    );
+    exit when cardinality(v_file_ids) = 0;
 
-  delete from public.encrypted_files where expires_at <= now();
-  get diagnostics v_file_count = row_count;
+    -- NOTE: current Supabase projects reject direct DELETE on storage tables,
+    -- so this does nothing there. Files must be removed via the Storage API.
+    begin
+      delete from storage.objects
+      where bucket_id = 'sessiz-files'
+        and name in (select storage_path from public.encrypted_files where id = any (v_file_ids));
+    exception when others then null;
+    end;
 
-  delete from public.join_requests where expires_at <= now();
-  get diagnostics v_req_count = row_count;
+    delete from public.encrypted_files where id = any (v_file_ids);
+    get diagnostics v_rows = row_count;
+    v_file_count := v_file_count + v_rows;
+    exit when v_rows < c_batch;
+  end loop;
 
-  delete from public.join_attempts
-  where (locked_until is not null and locked_until <= now())
-     or (locked_until is null and updated_at <= now() - interval '15 minutes');
+  for i in 1..c_max_batches loop
+    delete from public.join_requests
+    where ctid = any (array(
+      select ctid from public.join_requests
+      where expires_at <= now()
+      order by expires_at
+      limit c_batch
+      for update skip locked
+    ));
+    get diagnostics v_rows = row_count;
+    v_req_count := v_req_count + v_rows;
+    exit when v_rows < c_batch;
+  end loop;
+
+  for i in 1..c_max_batches loop
+    delete from public.join_attempts
+    where ctid = any (array(
+      select ctid from public.join_attempts
+      where (locked_until is not null and locked_until <= now())
+         or (locked_until is null and updated_at <= now() - interval '15 minutes')
+      limit c_batch
+      for update skip locked
+    ));
+    get diagnostics v_rows = row_count;
+    exit when v_rows < c_batch;
+  end loop;
 
   return jsonb_build_object(
     'deleted_messages', v_msg_count,
@@ -1687,6 +1755,7 @@ drop function if exists public.sessiz_decide_join_request(text, uuid, text, text
 drop function if exists public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text);
 drop function if exists public.sessiz_update_room_settings(text, text, integer, boolean, boolean, integer, integer, text, text, boolean);
 drop function if exists public.sessiz_rotate_password(text, text, text, text, text, text, boolean);
+drop function if exists public.sessiz_list_messages(text, text);
 grant execute on function public.sessiz_lookup_room(text) to anon, authenticated;
 grant execute on function public.sessiz_get_room_state(text, text) to anon, authenticated;
 grant execute on function public.sessiz_create_room(text, text, text, text, text, text, text, text, text, boolean, boolean, text) to anon, authenticated;
@@ -1705,13 +1774,14 @@ grant execute on function public.sessiz_update_room_settings(text, text, integer
 grant execute on function public.sessiz_rotate_password(text, text, text, text, text, text, boolean, text) to anon, authenticated;
 grant execute on function public.sessiz_clear_messages(text, text) to anon, authenticated;
 grant execute on function public.sessiz_reset_lockouts(text, text) to anon, authenticated;
-grant execute on function public.sessiz_list_messages(text, text) to anon, authenticated;
+grant execute on function public.sessiz_list_messages(text, text, integer, timestamptz) to anon, authenticated;
 grant execute on function public.sessiz_send_message(text, text, text, text, text, uuid) to anon, authenticated;
 grant execute on function public.sessiz_delete_message(text, uuid, text) to anon, authenticated;
 grant execute on function public.sessiz_register_file(text, text, text, text, text, text, integer) to anon, authenticated;
 grant execute on function public.sessiz_get_file_meta(text, uuid, text) to anon, authenticated;
 grant execute on function public.sessiz_destroy_room(text, text) to anon, authenticated;
-grant execute on function public.sessiz_purge_expired() to anon, authenticated;
+-- Clients must not run the purge. PUBLIC has EXECUTE by default, so revoke it too.
+revoke execute on function public.sessiz_purge_expired() from public, anon, authenticated;
 
 -- pg_cron automatic cleanup
 do $$
@@ -1722,8 +1792,15 @@ begin
 
   perform cron.schedule(
     'sessiz-24h-purge',
-    '*/15 * * * *',
+    '* * * * *',
     'select public.sessiz_purge_expired();'
+  );
+
+  -- pg_cron keeps a log row per run; trim it daily
+  perform cron.schedule(
+    'sessiz-cron-log-trim',
+    '17 3 * * *',
+    $job$delete from cron.job_run_details where end_time < now() - interval '3 days';$job$
   );
 exception
   when others then
