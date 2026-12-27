@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Plus, Send } from 'lucide-react';
 import { NATIVE_EMOJI_GROUPS, QUICK_REACTIONS, sanitizeEmoji } from '../lib/emojis';
 
@@ -12,7 +13,18 @@ interface ReactionPickerProps {
 export function ReactionPicker({ align, openDown = false, onPick, onClose }: ReactionPickerProps) {
   const [expanded, setExpanded] = useState(false);
   const [customEmoji, setCustomEmoji] = useState('');
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false
+  );
   const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 639px)');
+    const sync = () => setIsMobile(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
 
   useEffect(() => {
     const handlePointerDown = (e: PointerEvent) => {
@@ -42,29 +54,21 @@ export function ReactionPicker({ align, openDown = false, onPick, onClose }: Rea
     setCustomEmoji('');
   };
 
-  return (
-    <>
-      <div
-        aria-hidden="true"
-        data-reaction-picker="backdrop"
-        onClick={(e) => {
-          e.stopPropagation();
-          onClose();
-        }}
-        className="q-glass-backdrop fixed inset-0 z-40 sm:hidden"
-      />
-      <div
-        ref={rootRef}
-        data-reaction-picker="panel"
-        role="dialog"
-        aria-label="Add emoji reaction"
-        onClick={(e) => e.stopPropagation()}
-        className={`q-glass-modal fixed inset-x-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-50 sm:absolute sm:inset-x-auto sm:z-50 rounded-xl border ${
-          openDown
-            ? 'sm:top-full sm:bottom-auto sm:mt-1.5'
-            : 'sm:bottom-full sm:top-auto sm:mb-1.5'
-        } ${align === 'right' ? 'sm:right-0' : 'sm:left-0'}`}
-      >
+  const panel = (
+    <div
+      ref={rootRef}
+      data-reaction-picker="panel"
+      role="dialog"
+      aria-label="Add emoji reaction"
+      onClick={(e) => e.stopPropagation()}
+      className={
+        isMobile
+          ? 'q-glass-modal fixed inset-x-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-50 rounded-xl border max-h-[70dvh] overflow-y-auto'
+          : `q-glass-modal absolute z-50 rounded-xl border ${
+              openDown ? 'top-full mt-1.5' : 'bottom-full mb-1.5'
+            } ${align === 'right' ? 'right-0' : 'left-0'}`
+      }
+    >
         {/* Quick reactions bar */}
         <div className="flex items-center justify-between sm:justify-start gap-0.5 p-1.5 sm:p-1">
           {QUICK_REACTIONS.map((emoji) => (
@@ -157,6 +161,25 @@ export function ReactionPicker({ align, openDown = false, onPick, onClose }: Rea
           </div>
         )}
       </div>
-    </>
   );
+
+  if (isMobile && typeof document !== 'undefined') {
+    return createPortal(
+      <>
+        <div
+          aria-hidden="true"
+          data-reaction-picker="backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            onClose();
+          }}
+          className="q-glass-backdrop fixed inset-0 z-40"
+        />
+        {panel}
+      </>,
+      document.body
+    );
+  }
+
+  return panel;
 }

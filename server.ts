@@ -1412,7 +1412,27 @@ async function startServer() {
       return;
     }
     purgeExpired(roomId);
-    res.json({ messages: messages.get(roomId) ?? [] });
+    const all = messages.get(roomId) ?? [];
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(100, Math.max(1, Math.trunc(rawLimit)))
+      : 50;
+    const before =
+      typeof req.query.before === 'string' && req.query.before.length > 0
+        ? req.query.before
+        : null;
+    const filtered = before
+      ? all.filter((m) => {
+          const mt = Date.parse(m.createdAt);
+          const bt = Date.parse(before);
+          if (Number.isFinite(mt) && Number.isFinite(bt) && mt !== bt) {
+            return mt < bt;
+          }
+          return m.createdAt < before;
+        })
+      : all;
+    const sorted = [...filtered].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    res.json({ messages: sorted.slice(-limit) });
   });
 
   // Post encrypted message (strictly ciphertext + IV + anti-flood / slow-mode / mute enforcement)

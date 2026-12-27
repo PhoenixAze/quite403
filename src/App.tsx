@@ -55,6 +55,37 @@ export default function App() {
     saveAppearance(appearance);
   }, [appearance]);
 
+  // Keep shell pinned to the real visible viewport on Android WebView (soft keyboard resize/pan fixes).
+  useEffect(() => {
+    const root = document.documentElement;
+    const vv = window.visualViewport;
+
+    const syncViewport = () => {
+      if (vv && vv.scale > 1.01) return;
+      const height = vv ? Math.round(vv.height) : window.innerHeight;
+      if (height > 0) {
+        root.style.setProperty('--q-app-height', `${height}px`);
+      }
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        window.scrollTo(0, 0);
+      }
+    };
+
+    syncViewport();
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
+    vv?.addEventListener('resize', syncViewport);
+    vv?.addEventListener('scroll', syncViewport);
+
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+      vv?.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('scroll', syncViewport);
+      root.style.removeProperty('--q-app-height');
+    };
+  }, []);
+
   useEffect(() => {
     let active = true;
     const resolved = resolveAppServerConfig();
@@ -331,14 +362,14 @@ export default function App() {
 
   if (restoring) {
     return (
-      <div className="h-dvh w-full flex items-center justify-center bg-[var(--q-canvas)] text-sm text-[var(--q-ink-secondary)]">
+      <div className="h-[var(--q-app-height,100dvh)] w-full flex items-center justify-center bg-[var(--q-canvas)] text-sm text-[var(--q-ink-secondary)]">
         Restoring sessions...
       </div>
     );
   }
 
   return (
-    <div className="q-chat-shell h-dvh w-full overflow-hidden text-[var(--q-ink)] flex flex-col lg:flex-row">
+    <div className="q-chat-shell h-[var(--q-app-height,100dvh)] w-full overflow-hidden text-[var(--q-ink)] flex flex-col lg:flex-row">
       {/* Multi-group rail visible whenever the user has at least 1 open group */}
       {rooms.length > 0 && (
         <RoomRail

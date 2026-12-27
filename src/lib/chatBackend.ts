@@ -97,15 +97,22 @@ export class SendMessageError extends Error {
 const CLIENT_ID_STORAGE_KEY = 'quite.client_id.v1';
 let memoryClientId: string | null = null;
 
+function generateClientId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return randomToken(24);
+}
+
 function getOrCreateClientId(): string {
   try {
-    const existing = window.localStorage.getItem(CLIENT_ID_STORAGE_KEY);
-    if (existing && existing.length >= 16) return existing;
-    const created = randomToken(24);
+    const existing = window.localStorage.getItem(CLIENT_ID_STORAGE_KEY)?.trim();
+    if (existing && existing.length >= 8) return existing;
+    const created = generateClientId();
     window.localStorage.setItem(CLIENT_ID_STORAGE_KEY, created);
     return created;
   } catch {
-    if (!memoryClientId) memoryClientId = randomToken(24);
+    if (!memoryClientId) memoryClientId = generateClientId();
     return memoryClientId;
   }
 }
@@ -964,15 +971,34 @@ export async function resetRoomLockouts(
   return { cleared: Number(result.cleared ?? 0) };
 }
 
+export const DEFAULT_MESSAGE_PAGE_SIZE = 50;
+export const MAX_MESSAGE_PAGE_SIZE = 100;
+
+export interface FetchMessagesOptions {
+  limit?: number;
+  /** Raw `created_at` timestamp string from the oldest loaded message (never converted to Date). */
+  before?: string | null;
+}
+
 export async function fetchMessages(
   config: ServerConfig,
   roomId: string,
-  token: string
+  token: string,
+  options?: FetchMessagesOptions
 ): Promise<EncryptedMessageRecord[]> {
+  const limit =
+    typeof options?.limit === 'number' && Number.isFinite(options.limit)
+      ? Math.min(MAX_MESSAGE_PAGE_SIZE, Math.max(1, Math.trunc(options.limit)))
+      : DEFAULT_MESSAGE_PAGE_SIZE;
+  const before =
+    typeof options?.before === 'string' && options.before.length > 0 ? options.before : null;
+
   if (config.mode === 'relay') {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (before) qs.set('before', before);
     const res = await relayFetch<{ messages: EncryptedMessageRecord[] }>(
       config.url,
-      `/api/relay/rooms/${encodeURIComponent(roomId)}/messages`,
+      `/api/relay/rooms/${encodeURIComponent(roomId)}/messages?${qs.toString()}`,
       {},
       token
     );
@@ -980,10 +1006,20 @@ export async function fetchMessages(
   }
 
   const supabase = getSupabase(config);
-  const { data, error } = await supabase.rpc('sessiz_list_messages', {
+  const rpcParams: {
+    p_room_id: string;
+    p_token: string;
+    p_limit: number;
+    p_before?: string;
+  } = {
     p_room_id: roomId,
     p_token: token,
-  });
+    p_limit: limit,
+  };
+  if (before) {
+    rpcParams.p_before = before;
+  }
+  const { data, error } = await supabase.rpc('sessiz_list_messages', rpcParams);
   if (error) throw new Error(error.message);
   const list = Array.isArray(data) ? data : [];
   return list.map((row) => mapMessageRow(row as Record<string, unknown>));
@@ -1185,14 +1221,8 @@ export async function triggerPurge(
   if (config.mode === 'relay') {
     return relayFetch(config.url, `/api/relay/rooms/${encodeURIComponent(roomId)}/purge`, { method: 'POST' }, token);
   }
-  const supabase = getSupabase(config);
-  const { data, error } = await supabase.rpc('sessiz_purge_expired');
-  if (error) throw new Error(`Cleanup error: ${error.message}`);
-  const result = (data ?? {}) as Record<string, unknown>;
-  return {
-    deletedMessages: Number(result.deleted_messages ?? 0),
-    deletedFiles: Number(result.deleted_files ?? 0),
-  };
+  // Supabase purges expired rows automatically via server-side cron; clients cannot invoke it.
+  return { deletedMessages: 0, deletedFiles: 0 };
 }
 
 export async function destroyRoom(

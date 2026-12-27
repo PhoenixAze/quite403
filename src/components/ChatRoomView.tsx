@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Clock,
@@ -44,6 +44,7 @@ import {
 import {
   clearRoomMessages,
   decideJoinRequest,
+  DEFAULT_MESSAGE_PAGE_SIZE,
   deleteEncryptedMessage,
   destroyRoom,
   downloadEncryptedFile,
@@ -123,6 +124,93 @@ interface ChatRoomViewProps {
 }
 
 const GROUP_WINDOW_MS = 3 * 60 * 1000;
+
+function parseSubMsFraction(timestamp: string): string {
+  const match = timestamp.match(/\.(\d+)/);
+  return match ? match[1] : '';
+}
+
+function compareCreatedAt(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+    return ta - tb;
+  }
+  if (a !== b) {
+    const fa = parseSubMsFraction(a);
+    const fb = parseSubMsFraction(b);
+    if (fa !== fb) return fa < fb ? -1 : 1;
+    return a < b ? -1 : 1;
+  }
+  return 0;
+}
+
+/** Returns the exact raw `createdAt` string of the oldest record without converting to Date. */
+function findOldestRawCreatedAt(records: Array<{ createdAt: string }>): string | null {
+  if (records.length === 0) return null;
+  let oldest = records[0].createdAt;
+  for (let i = 1; i < records.length; i++) {
+    if (compareCreatedAt(records[i].createdAt, oldest) < 0) {
+      oldest = records[i].createdAt;
+    }
+  }
+  return oldest;
+}
+
+/** Merges an incoming page into the existing message list by `id` without discarding older loaded pages. */
+function mergeMessagesById(
+  prev: ChatMessageView[],
+  incoming: ChatMessageView[],
+  dedupeTmp: boolean
+): ChatMessageView[] {
+  const byId = new Map<string, ChatMessageView>();
+  const matchedTmpIds = new Set<string>();
+  const prevNonTmpIds = new Set<string>();
+
+  for (const existing of prev) {
+    if (isExpired(existing.expiresAt)) continue;
+    byId.set(existing.id, existing);
+    if (!existing.id.startsWith('tmp-')) {
+      prevNonTmpIds.add(existing.id);
+    }
+  }
+
+  for (const inc of incoming) {
+    if (isExpired(inc.expiresAt)) continue;
+    if (dedupeTmp && !prevNonTmpIds.has(inc.id)) {
+      const incTs = Date.parse(inc.createdAt);
+      for (const existing of prev) {
+        if (!existing.id.startsWith('tmp-') || matchedTmpIds.has(existing.id)) continue;
+        if (existing.senderSessionId !== inc.senderSessionId) continue;
+        if (existing.text !== inc.text) continue;
+        if (Boolean(existing.reaction) !== Boolean(inc.reaction)) continue;
+        if (
+          existing.reaction &&
+          inc.reaction &&
+          (inc.reaction.targetId !== existing.reaction.targetId ||
+            inc.reaction.emoji !== existing.reaction.emoji ||
+            inc.reaction.action !== existing.reaction.action)
+        ) {
+          continue;
+        }
+        if (Math.abs(Date.parse(existing.createdAt) - incTs) < 20_000) {
+          matchedTmpIds.add(existing.id);
+          byId.delete(existing.id);
+          break;
+        }
+      }
+    }
+    byId.set(inc.id, inc);
+  }
+
+  const next = Array.from(byId.values());
+  next.sort((a, b) => {
+    const cmp = compareCreatedAt(a.createdAt, b.createdAt);
+    if (cmp !== 0) return cmp;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  return next;
+}
 
 function areSettingsEqual(a: RoomSettings, b: RoomSettings): boolean {
   return (
@@ -292,7 +380,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
     <article
       id={`msg-${msg.id}`}
       data-testid="chat-message"
-      className={`${reactionPickerOpen ? 'q-msg-row-open' : 'q-msg-row'} group flex items-end gap-2 ${
+      className={`${reactionPickerOpen ? 'q-msg-row-open' : 'q-msg-row'} group flex items-end gap-2 w-full min-w-0 max-w-full ${
         isOwn ? 'justify-end' : 'justify-start'
       } ${animateIn ? (isOwn ? 'q-msg-in-self' : 'q-msg-in-other') : ''} ${spacingClass}`}
     >
@@ -328,12 +416,12 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
           />
         )}
         {!sameSenderAsPrev && !isOwn && (
-          <div className="flex items-center gap-1.5 px-1 pb-1 text-xs">
+          <div className="flex items-center gap-1.5 px-1 pb-1 text-xs min-w-0 max-w-full">
             <span className="font-semibold text-[var(--q-ink-secondary)] truncate">
               {msg.senderNick}
             </span>
             {isSenderAdmin && (
-              <span className="text-[11px] text-[var(--q-ink-muted)]">· admin</span>
+              <span className="text-[11px] text-[var(--q-ink-muted)] shrink-0">· admin</span>
             )}
           </div>
         )}
@@ -345,7 +433,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
             if (target.closest('button, a, input, textarea')) return;
             onToggleMobileActions(msg.id);
           }}
-          className={`${bubblePadClass} border transition-colors ${
+          className={`${bubblePadClass} max-w-full min-w-0 overflow-hidden border transition-colors ${
             isHighlighted ? 'q-reply-flash' : ''
           } ${
             isOwn
@@ -383,7 +471,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
           {msg.messageType === 'text' ? (
             <p
               style={{ fontSize: sizeOpt.px, lineHeight: sizeOpt.lineHeight }}
-              className={`whitespace-pre-wrap break-words ${
+              className={`whitespace-pre-wrap break-words [overflow-wrap:anywhere] max-w-full ${
                 msg.decryptFailed
                   ? isOwn
                     ? 'opacity-80 italic'
@@ -445,7 +533,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
 
               if (previewUrl && mediaKind === 'video') {
                 return (
-                  <div className="space-y-1.5 w-[min(340px,72vw)]">
+                  <div className="space-y-1.5 w-[min(340px,100%)] max-w-full">
                     <div className="relative overflow-hidden rounded-xl border border-black/20 bg-black">
                       <video
                         src={previewUrl}
@@ -488,7 +576,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
 
               if (previewUrl && mediaKind === 'audio') {
                 return (
-                  <div className="space-y-2 w-[min(300px,72vw)]">
+                  <div className="space-y-2 w-[min(300px,100%)] max-w-full">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <Music className="w-4 h-4 shrink-0 opacity-75" aria-hidden="true" />
@@ -735,6 +823,8 @@ export function ChatRoomView({
   const [reauthError, setReauthError] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [draft, setDraft] = useState('');
   const [uploadingFile, setUploadingFile] = useState(false);
   const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
@@ -777,6 +867,10 @@ export function ChatRoomView({
   const syncSeqRef = useRef(0);
   const clearEpochRef = useRef(0);
   const hasInitialScrolledRef = useRef(false);
+  const oldestCursorRef = useRef<string | null>(null);
+  const loadingOlderRef = useRef(false);
+  const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const lastRenderedLastMsgIdRef = useRef<string | null>(null);
   const onExitRef = useRef(onExit);
   const onSessionUpdatedRef = useRef(onSessionUpdated);
   const onRoomMetaUpdateRef = useRef(onRoomMetaUpdate);
@@ -1017,28 +1111,20 @@ export function ChatRoomView({
     return () => clearInterval(timer);
   }, [hasFastTickNeed, revokePreviewUrl]);
 
-  // Keep textarea auto-sized via rAF and avoid forced reflows when empty
-  useEffect(() => {
+  // Synchronously auto-size textarea without flicker/height collapse on Android typing
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (resizeRafRef.current !== null) {
+      window.cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = null;
+    }
     if (!draft) {
       el.style.height = '';
       return;
     }
-    if (resizeRafRef.current !== null) {
-      window.cancelAnimationFrame(resizeRafRef.current);
-    }
-    resizeRafRef.current = window.requestAnimationFrame(() => {
-      resizeRafRef.current = null;
-      el.style.height = 'auto';
-      el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
-    });
-    return () => {
-      if (resizeRafRef.current !== null) {
-        window.cancelAnimationFrame(resizeRafRef.current);
-        resizeRafRef.current = null;
-      }
-    };
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
   }, [draft]);
 
   // Initial load + real-time subscription + role sync (scoped strictly to room identity & key)
@@ -1053,6 +1139,12 @@ export function ChatRoomView({
 
     hasInitialScrolledRef.current = false;
     initialMsgIdsRef.current = null;
+    oldestCursorRef.current = null;
+    loadingOlderRef.current = false;
+    pendingScrollRestoreRef.current = null;
+    lastRenderedLastMsgIdRef.current = null;
+    setHasMoreOlder(false);
+    setLoadingOlder(false);
 
     async function syncRoomState(showLoader: boolean, checkLookup: boolean) {
       if (!showLoader && syncInFlightRef.current) return;
@@ -1071,7 +1163,7 @@ export function ChatRoomView({
         }
 
         const [rawMessages, initialMembers, roomState] = await Promise.all([
-          fetchMessages(serverConfig, roomId, memberToken),
+          fetchMessages(serverConfig, roomId, memberToken, { limit: DEFAULT_MESSAGE_PAGE_SIZE }),
           fetchMembers(serverConfig, roomId, memberToken),
           fetchRoomState(serverConfig, roomId, memberToken).catch(() => null),
         ]);
@@ -1111,49 +1203,22 @@ export function ChatRoomView({
         if (!active || seq !== syncSeqRef.current) return;
 
         if (clearEpochRef.current === startClearEpoch) {
+          if (showLoader) {
+            oldestCursorRef.current = findOldestRawCreatedAt(rawMessages);
+            setHasMoreOlder(rawMessages.length >= DEFAULT_MESSAGE_PAGE_SIZE);
+          }
+
           setMessages((prev) => {
-            // Preserve any message sent locally while this snapshot was in flight,
-            // while deduplicating optimistic tmp- entries whose real record just arrived.
-            const incomingIds = new Set(decrypted.map((m) => m.id));
-            const prevIds = new Set(prev.map((m) => m.id));
-            const next = [...decrypted];
-            if (!showLoader) {
-              for (const existing of prev) {
-                if (incomingIds.has(existing.id) || isExpired(existing.expiresAt)) continue;
-                const isTmp = existing.id.startsWith('tmp-');
-                if (isTmp) {
-                  const existingTs = Date.parse(existing.createdAt);
-                  const alreadyArrived = decrypted.some((inc) => {
-                    if (prevIds.has(inc.id)) return false;
-                    if (inc.senderSessionId !== existing.senderSessionId) return false;
-                    if (inc.text !== existing.text) return false;
-                    if (Boolean(inc.reaction) !== Boolean(existing.reaction)) return false;
-                    if (
-                      existing.reaction &&
-                      inc.reaction &&
-                      (inc.reaction.targetId !== existing.reaction.targetId ||
-                        inc.reaction.emoji !== existing.reaction.emoji ||
-                        inc.reaction.action !== existing.reaction.action)
-                    ) {
-                      return false;
-                    }
-                    return Math.abs(Date.parse(inc.createdAt) - existingTs) < 20_000;
-                  });
-                  if (!alreadyArrived) next.push(existing);
-                } else if (
-                  existing.senderSessionId === mySessionId &&
-                  Date.now() - Date.parse(existing.createdAt) < 15_000
-                ) {
-                  next.push(existing);
-                }
-              }
-            }
-            next.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+            const next = mergeMessagesById(prev, decrypted, !showLoader);
 
             // Avoid state update if message list is identical
             if (
               prev.length === next.length &&
-              prev.every((m, idx) => m === next[idx] || (m.id === next[idx].id && m.decryptFailed === next[idx].decryptFailed))
+              prev.every(
+                (m, idx) =>
+                  m === next[idx] ||
+                  (m.id === next[idx].id && m.decryptFailed === next[idx].decryptFailed)
+              )
             ) {
               return prev;
             }
@@ -1173,7 +1238,9 @@ export function ChatRoomView({
                 onRoomMetaUpdateRef.current?.(roomId, { unreadDelta });
               }
             }
-            knownMessageIdsRef.current = new Set(next.map((m) => m.id));
+            for (const m of next) {
+              knownMessageIdsRef.current.add(m.id);
+            }
             return next;
           });
         }
@@ -1311,6 +1378,10 @@ export function ChatRoomView({
         onMessagesCleared: () => {
           if (!active) return;
           clearEpochRef.current += 1;
+          oldestCursorRef.current = null;
+          pendingScrollRestoreRef.current = null;
+          lastRenderedLastMsgIdRef.current = null;
+          setHasMoreOlder(false);
           knownMessageIdsRef.current.clear();
           for (const url of Object.values(previewUrlsRef.current)) {
             URL.revokeObjectURL(url);
@@ -1405,22 +1476,141 @@ export function ChatRoomView({
     showNotice,
   ]);
 
+  const handleLoadOlderMessages = useCallback(async () => {
+    if (loadingOlderRef.current || !hasMoreOlder) return;
+    const beforeCursor = oldestCursorRef.current;
+    if (!beforeCursor) {
+      setHasMoreOlder(false);
+      return;
+    }
+
+    const current = sessionRef.current;
+    const startClearEpoch = clearEpochRef.current;
+    const startRoomId = current.roomId;
+    const stream = streamRef.current;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+
+    try {
+      const olderRaw = await fetchMessages(current.server, current.roomId, current.memberToken, {
+        limit: DEFAULT_MESSAGE_PAGE_SIZE,
+        before: beforeCursor,
+      });
+      if (
+        clearEpochRef.current !== startClearEpoch ||
+        sessionRef.current.roomId !== startRoomId
+      ) {
+        return;
+      }
+
+      if (olderRaw.length === 0) {
+        setHasMoreOlder(false);
+        return;
+      }
+
+      const nextOldest = findOldestRawCreatedAt(olderRaw);
+      if (nextOldest && compareCreatedAt(nextOldest, beforeCursor) < 0) {
+        oldestCursorRef.current = nextOldest;
+      }
+      if (olderRaw.length < DEFAULT_MESSAGE_PAGE_SIZE || nextOldest === beforeCursor) {
+        setHasMoreOlder(false);
+      }
+
+      const validRaw = olderRaw.filter((m) => !isExpired(m.expiresAt));
+      const decrypted = await Promise.all(
+        validRaw.map((m) => decryptMessageRecord(m, sessionRef.current.key))
+      );
+      if (
+        clearEpochRef.current !== startClearEpoch ||
+        sessionRef.current.roomId !== startRoomId
+      ) {
+        return;
+      }
+
+      for (const m of decrypted) {
+        knownMessageIdsRef.current.add(m.id);
+        initialMsgIdsRef.current?.add(m.id);
+      }
+
+      if (stream) {
+        pendingScrollRestoreRef.current = {
+          scrollHeight: stream.scrollHeight,
+          scrollTop: stream.scrollTop,
+        };
+      }
+
+      setMessages((prev) => {
+        const next = mergeMessagesById(prev, decrypted, false);
+        if (
+          prev.length === next.length &&
+          prev.every((m, idx) => m === next[idx] || m.id === next[idx].id)
+        ) {
+          pendingScrollRestoreRef.current = null;
+          return prev;
+        }
+        return next;
+      });
+    } catch (err) {
+      pendingScrollRestoreRef.current = null;
+      showNotice('error', err instanceof Error ? err.message : 'Failed to load older messages.');
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [decryptMessageRecord, hasMoreOlder, showNotice]);
+
+  const scrollStreamToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const stream = streamRef.current;
+    if (!stream) return;
+    if (behavior === 'smooth') {
+      stream.scrollTo({ top: stream.scrollHeight, behavior: 'smooth' });
+    } else {
+      stream.scrollTop = stream.scrollHeight;
+    }
+  }, []);
+
+  const handleStreamScroll = useCallback(
+    (e: React.UIEvent<HTMLElement>) => {
+      if (loading || loadingOlderRef.current || !hasMoreOlder) return;
+      if (!hasInitialScrolledRef.current) return;
+      const el = e.currentTarget;
+      if (el.scrollHeight <= el.clientHeight + 40) return;
+      if (el.scrollTop <= 120) {
+        void handleLoadOlderMessages();
+      }
+    },
+    [handleLoadOlderMessages, hasMoreOlder, loading]
+  );
+
   useEffect(() => {
     if (!isActiveTab || loading) return;
     if (!hasInitialScrolledRef.current) {
       hasInitialScrolledRef.current = true;
       initialMsgIdsRef.current = new Set(messages.map((m) => m.id));
-      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+      lastRenderedLastMsgIdRef.current = messages.length > 0 ? messages[messages.length - 1].id : null;
+      scrollStreamToBottom('auto');
+      return;
+    }
+    if (pendingScrollRestoreRef.current) {
+      const { scrollHeight, scrollTop } = pendingScrollRestoreRef.current;
+      pendingScrollRestoreRef.current = null;
+      const stream = streamRef.current;
+      if (stream) {
+        stream.scrollTop = Math.max(0, scrollTop + (stream.scrollHeight - scrollHeight));
+      }
+      lastRenderedLastMsgIdRef.current = messages.length > 0 ? messages[messages.length - 1].id : null;
       return;
     }
     const stream = streamRef.current;
     if (!stream) return;
     const distanceFromBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
     const lastMsg = messages[messages.length - 1];
-    if (distanceFromBottom < 180 || lastMsg?.senderSessionId === session.sessionId) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const lastMsgChanged = (lastMsg?.id ?? null) !== lastRenderedLastMsgIdRef.current;
+    lastRenderedLastMsgIdRef.current = lastMsg?.id ?? null;
+    if (lastMsgChanged && (distanceFromBottom < 180 || lastMsg?.senderSessionId === session.sessionId)) {
+      scrollStreamToBottom('smooth');
     }
-  }, [messages, isActiveTab, loading, session.sessionId]);
+  }, [messages, isActiveTab, loading, scrollStreamToBottom, session.sessionId]);
 
   const handleCopyRoomId = async () => {
     const ok = await copyTextToClipboard(session.roomId);
@@ -1632,7 +1822,14 @@ export function ChatRoomView({
         showNotice('info', 'The original message is no longer available (expired or deleted).');
         return;
       }
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const stream = streamRef.current;
+      if (stream) {
+        const elRect = el.getBoundingClientRect();
+        const streamRect = stream.getBoundingClientRect();
+        const targetTop =
+          stream.scrollTop + (elRect.top - streamRect.top) - stream.clientHeight / 2 + elRect.height / 2;
+        stream.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+      }
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
       }
@@ -2128,6 +2325,10 @@ export function ChatRoomView({
     if (updated.settings) setSettings(updated.settings);
     if (clearMessages) {
       clearEpochRef.current += 1;
+      oldestCursorRef.current = null;
+      pendingScrollRestoreRef.current = null;
+      lastRenderedLastMsgIdRef.current = null;
+      setHasMoreOlder(false);
       knownMessageIdsRef.current.clear();
       for (const url of Object.values(previewUrlsRef.current)) URL.revokeObjectURL(url);
       attemptedPreviewIdsRef.current.clear();
@@ -2148,6 +2349,10 @@ export function ChatRoomView({
   const handleClearMessages = async () => {
     await clearRoomMessages(session.server, session.roomId, authAdminToken);
     clearEpochRef.current += 1;
+    oldestCursorRef.current = null;
+    pendingScrollRestoreRef.current = null;
+    lastRenderedLastMsgIdRef.current = null;
+    setHasMoreOlder(false);
     knownMessageIdsRef.current.clear();
     for (const url of Object.values(previewUrlsRef.current)) URL.revokeObjectURL(url);
     attemptedPreviewIdsRef.current.clear();
@@ -2656,13 +2861,16 @@ export function ChatRoomView({
       )}
 
       {/* Full-width main chat pane */}
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 h-full overflow-hidden">
         {/* Top bar */}
         <header className="q-glass-header h-14 px-3 sm:px-6 lg:px-7 border-b flex items-center justify-between gap-2 sm:gap-4 shrink-0 z-10">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setSidebarOpen(true)}
+              onClick={() => {
+                textareaRef.current?.blur();
+                setSidebarOpen(true);
+              }}
               aria-label="Open group panel"
               className="lg:hidden h-9 w-9 inline-flex items-center justify-center -ml-1 rounded-xl text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:bg-[var(--q-elevated)] shrink-0"
             >
@@ -2699,15 +2907,17 @@ export function ChatRoomView({
                 <span className="hidden sm:inline">Group settings</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleManualPurge}
-              aria-label="Purge expired messages"
-              className="q-glass-control h-9 w-9 sm:w-auto sm:h-8 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl border hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
-            >
-              <Clock className="w-4 h-4 sm:w-3.5 sm:h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Purge expired</span>
-            </button>
+            {session.server.mode === 'relay' && (
+              <button
+                type="button"
+                onClick={handleManualPurge}
+                aria-label="Purge expired messages"
+                className="q-glass-control h-9 w-9 sm:w-auto sm:h-8 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl border hover:border-[var(--q-border-strong)] text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Clock className="w-4 h-4 sm:w-3.5 sm:h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Purge expired</span>
+              </button>
+            )}
           </div>
         </header>
 
@@ -2721,12 +2931,12 @@ export function ChatRoomView({
                 : 'bg-[var(--q-elevated)] text-[var(--q-ink)]'
             }`}
           >
-            <span>{notice.text}</span>
+            <span className="min-w-0 flex-1 break-words">{notice.text}</span>
             <button
               type="button"
               onClick={() => setNotice(null)}
               aria-label="Close notification"
-              className="p-0.5 text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)]"
+              className="p-0.5 text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -2736,17 +2946,18 @@ export function ChatRoomView({
         {/* Full-width asymmetric chat stream */}
         <main
           ref={streamRef}
-          className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-5 w-full"
+          onScroll={handleStreamScroll}
+          className="q-chat-stream flex-1 min-h-0 min-w-0 w-full px-4 sm:px-6 lg:px-8 py-5"
           aria-label="Encrypted message stream"
         >
           {loading ? (
             <div className="space-y-4 py-2">
               <div className="flex flex-col items-start gap-2">
                 <div className="h-3 w-24 rounded bg-[var(--q-elevated)]" />
-                <div className="h-12 w-72 rounded-2xl rounded-bl-sm bg-[var(--q-other-bg)]" />
+                <div className="h-12 w-72 max-w-[82%] rounded-2xl rounded-bl-sm bg-[var(--q-other-bg)]" />
               </div>
               <div className="flex flex-col items-end gap-2">
-                <div className="h-11 w-64 rounded-2xl rounded-br-sm bg-[var(--q-elevated)]" />
+                <div className="h-11 w-64 max-w-[76%] rounded-2xl rounded-br-sm bg-[var(--q-elevated)]" />
               </div>
             </div>
           ) : visibleMessages.length === 0 ? (
@@ -2765,6 +2976,19 @@ export function ChatRoomView({
             </div>
           ) : (
             <div className="w-full space-y-1">
+              {hasMoreOlder && (
+                <div className="flex justify-center pb-3">
+                  <button
+                    type="button"
+                    disabled={loadingOlder}
+                    onClick={() => void handleLoadOlderMessages()}
+                    className="q-glass-control h-8 px-3 inline-flex items-center gap-1.5 rounded-xl border text-xs text-[var(--q-ink-secondary)] hover:text-[var(--q-ink)] hover:border-[var(--q-border-strong)] disabled:opacity-60 transition-colors"
+                  >
+                    {loadingOlder && <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />}
+                    <span>{loadingOlder ? 'Loading older messages...' : 'Load older messages'}</span>
+                  </button>
+                </div>
+              )}
               {visibleMessages.map((msg, idx) => {
                 const isOwn = msg.senderSessionId === session.sessionId;
                 const prev = idx > 0 ? visibleMessages[idx - 1] : null;
@@ -2915,7 +3139,7 @@ export function ChatRoomView({
                   const dist = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
                   if (dist < 220) {
                     window.setTimeout(() => {
-                      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+                      scrollStreamToBottom('auto');
                     }, 180);
                   }
                 }}
@@ -2935,7 +3159,7 @@ export function ChatRoomView({
                         : 'Message...'
                 }
                 aria-label="Encrypted message text"
-                className="flex-1 min-h-[36px] max-h-[128px] sm:max-h-[140px] px-2 py-1.5 bg-transparent leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:outline-none transition-colors min-w-0 resize-none"
+                className="flex-1 min-h-[36px] max-h-[128px] px-2 py-1.5 bg-transparent leading-snug text-[var(--q-ink)] placeholder:text-[var(--q-ink-muted)] focus:outline-none overflow-y-auto min-w-0 resize-none"
               />
 
               <button

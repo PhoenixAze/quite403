@@ -30,10 +30,10 @@ export function RoomRail({
   return (
     <nav
       aria-label="Open groups"
-      className="q-glass-rail flex flex-row lg:flex-col items-center gap-2 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 lg:px-0 lg:py-3.5 border-b lg:border-b-0 lg:border-r shrink-0 overflow-x-auto no-scrollbar lg:overflow-x-visible lg:overflow-y-auto lg:w-[68px]"
+      className="q-glass-rail flex flex-row lg:flex-col items-center gap-2 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 lg:px-0 lg:py-3.5 border-b lg:border-b-0 lg:border-r shrink-0 overflow-hidden lg:overflow-x-visible lg:overflow-y-auto lg:w-[68px]"
     >
       {/* Open room icons */}
-      <div className="flex flex-row lg:flex-col items-center gap-2 flex-1 lg:flex-none min-w-0">
+      <div className="flex flex-row lg:flex-col items-center gap-2 flex-1 lg:flex-none min-w-0 overflow-x-auto overflow-y-hidden py-1.5 -my-1.5 px-0.5 lg:p-0 lg:m-0 no-scrollbar lg:overflow-visible">
         {rooms.map((room) => {
           const isActive = !showingEntry && activeRoomId === room.roomId;
           const badgeCount =
