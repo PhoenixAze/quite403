@@ -47,7 +47,7 @@ import {
   DEFAULT_MESSAGE_PAGE_SIZE,
   deleteEncryptedMessage,
   destroyRoom,
-  downloadEncryptedFile,
+  downloadEncryptedFileBytes,
   fetchMembers,
   fetchMessages,
   fetchPendingRequests,
@@ -64,20 +64,21 @@ import {
   subscribeToRoom,
   triggerPurge,
   updateRoomSettings,
-  uploadEncryptedFile,
+  uploadEncryptedFileBytes,
   verifyRotatedPassword,
 } from '../lib/chatBackend';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
-  decryptBytes,
+  decryptBytesRaw,
   decryptText,
   deriveRoomCrypto,
-  encryptBytes,
+  encryptBytesRaw,
   encryptText,
   randomSaltBase64,
   serializePublicKeyEnvelope,
   wrapRoomKeyForRequester,
 } from '../lib/crypto';
+import { openOrShareBlobUrl, saveBlobToDevice, saveBlobUrlToDevice } from '../lib/download';
 import {
   formatClockTime,
   formatRemainingTtl,
@@ -94,7 +95,12 @@ import {
 import { RoomSettingsModal } from './RoomSettingsModal';
 import { ReactionPicker } from './ReactionPicker';
 import { MediaViewerModal, type MediaViewerItem } from './MediaViewerModal';
-import { getMediaKind, isAutoPreviewable, isViewableInModal } from '../lib/media';
+import {
+  getMediaKind,
+  isAutoPreviewable,
+  isViewableInModal,
+  resolveSafePreviewMimeType,
+} from '../lib/media';
 import {
   DEFAULT_APPEARANCE,
   getFontById,
@@ -298,6 +304,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
   onToggleReaction,
   onJumpToMessage,
 }: ChatMessageItemProps) {
+  const [failedInlineUrl, setFailedInlineUrl] = useState<string | null>(null);
   const fontOpt = getFontById(appearance.fontFamily);
   const sizeOpt = getFontSizeById(appearance.fontSize);
   const radiusOpt = getRadiusById(appearance.bubbleRadius);
@@ -531,7 +538,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
                 );
               }
 
-              if (previewUrl && mediaKind === 'video') {
+              if (previewUrl && mediaKind === 'video' && failedInlineUrl !== previewUrl) {
                 return (
                   <div className="space-y-1.5 w-[min(340px,100%)] max-w-full">
                     <div className="relative overflow-hidden rounded-xl border border-black/20 bg-black">
@@ -540,6 +547,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
                         controls
                         playsInline
                         preload="metadata"
+                        onError={() => setFailedInlineUrl(previewUrl)}
                         className="max-h-72 w-full rounded-xl bg-black"
                       />
                     </div>
@@ -574,7 +582,7 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
                 );
               }
 
-              if (previewUrl && mediaKind === 'audio') {
+              if (previewUrl && mediaKind === 'audio' && failedInlineUrl !== previewUrl) {
                 return (
                   <div className="space-y-2 w-[min(300px,100%)] max-w-full">
                     <div className="flex items-center justify-between gap-2">
@@ -598,7 +606,13 @@ const ChatMessageItem = React.memo(function ChatMessageItem({
                         <Download className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
                     </div>
-                    <audio src={previewUrl} controls preload="metadata" className="w-full h-9" />
+                    <audio
+                      src={previewUrl}
+                      controls
+                      preload="metadata"
+                      onError={() => setFailedInlineUrl(previewUrl)}
+                      className="w-full h-9"
+                    />
                   </div>
                 );
               }
@@ -851,6 +865,8 @@ export function ChatRoomView({
   const streamRef = useRef<HTMLElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const previewUrlsRef = useRef<Record<string, string>>({});
+  const previewMetaRef = useRef<Map<string, { name: string; mimeType: string }>>(new Map());
+  const pendingPreviewPromisesRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const attemptedPreviewIdsRef = useRef<Set<string>>(new Set());
   const activePreviewCountRef = useRef(0);
   const noticeTimerRef = useRef<number | null>(null);
@@ -942,6 +958,7 @@ export function ChatRoomView({
   }, [isAdmin, pendingRequests.length, session.roomId]);
 
   const revokePreviewUrl = useCallback((msgId: string) => {
+    previewMetaRef.current.delete(msgId);
     setPreviewUrls((prev) => {
       const url = prev[msgId];
       if (!url) return prev;
@@ -1386,6 +1403,7 @@ export function ChatRoomView({
           for (const url of Object.values(previewUrlsRef.current)) {
             URL.revokeObjectURL(url);
           }
+          previewMetaRef.current.clear();
           attemptedPreviewIdsRef.current.clear();
           setPreviewUrls({});
           setViewerMsgId(null);
@@ -1843,49 +1861,73 @@ export function ChatRoomView({
   );
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = '';
+      return;
+    }
 
     if (needsReauth) {
+      input.value = '';
       showNotice('error', 'Enter the new group password before sending files.');
       return;
     }
     if (cooldownRemainingSec > 0) {
+      input.value = '';
       showNotice('error', `Please wait ${cooldownRemainingSec}s before sending a file.`);
       return;
     }
     if (!settings.allowFiles) {
+      input.value = '';
       showNotice('error', 'File uploads are disabled by the group admin.');
       return;
     }
-    if (file.size <= 0) {
-      showNotice('error', 'Cannot send an empty file.');
-      return;
-    }
     if (file.size > maxFileBytes) {
+      input.value = '';
       showNotice('error', `File exceeds this group's limit (max ${settings.maxFileMb} MB).`);
       return;
     }
 
     const current = sessionRef.current;
     const cleanName = sanitizeFileName(file.name);
-    const mimeType = file.type || 'application/octet-stream';
+    const mimeType = resolveSafePreviewMimeType(file.type, cleanName);
 
     setUploadingFile(true);
     try {
-      const rawBuf = await file.arrayBuffer();
-      const encBlob = await encryptBytes(current.key, rawBuf);
-      const metaObj = { name: cleanName, mimeType, size: file.size };
+      let rawBuf: ArrayBuffer;
+      try {
+        rawBuf = await file.arrayBuffer();
+      } catch {
+        throw new Error('Could not read the selected file from this device. Please try picking it again.');
+      }
+
+      if (rawBuf.byteLength <= 0) {
+        showNotice('error', 'Cannot send an empty file.');
+        return;
+      }
+      if (rawBuf.byteLength > maxFileBytes) {
+        showNotice('error', `File exceeds this group's limit (max ${settings.maxFileMb} MB).`);
+        return;
+      }
+
+      const fileSize = rawBuf.byteLength;
+      const encBlob = await encryptBytesRaw(current.key, rawBuf);
+      const metaObj = { name: cleanName, mimeType, size: fileSize };
       const encMeta = await encryptText(current.key, JSON.stringify(metaObj));
 
-      const uploaded = await uploadEncryptedFile(current.server, current.roomId, current.memberToken, {
-        encryptedBase64: encBlob.encryptedBase64,
-        iv: encBlob.iv,
-        metaCiphertext: encMeta.ciphertext,
-        metaIv: encMeta.iv,
-        sizeBytes: file.size,
-      });
+      const uploaded = await uploadEncryptedFileBytes(
+        current.server,
+        current.roomId,
+        current.memberToken,
+        {
+          encryptedBytes: encBlob.encryptedBytes,
+          iv: encBlob.iv,
+          metaCiphertext: encMeta.ciphertext,
+          metaIv: encMeta.iv,
+          sizeBytes: fileSize,
+        }
+      );
 
       const replyRef = replyingTo ? buildReplyPreview(replyingTo) : undefined;
       const payload: DecryptedMessagePayload = {
@@ -1918,6 +1960,7 @@ export function ChatRoomView({
       if (isViewableInModal(sentKind)) {
         const localBlobUrl = URL.createObjectURL(new Blob([rawBuf], { type: mimeType }));
         attemptedPreviewIdsRef.current.add(record.id);
+        previewMetaRef.current.set(record.id, { name: cleanName, mimeType });
         setPreviewUrls((prev) => {
           if (prev[record.id]) URL.revokeObjectURL(prev[record.id]);
           return { ...prev, [record.id]: localBlobUrl };
@@ -1952,6 +1995,8 @@ export function ChatRoomView({
       }
       showNotice('error', err instanceof Error ? err.message : 'Failed to upload file.');
     } finally {
+      // Clear after reading so Android content:// handles remain valid during arrayBuffer()
+      input.value = '';
       setUploadingFile(false);
     }
   };
@@ -1961,38 +2006,62 @@ export function ChatRoomView({
     const existing = previewUrlsRef.current[msg.id];
     if (existing) return existing;
 
-    setLoadingPreviewIds((prev) => (prev[msg.id] ? prev : { ...prev, [msg.id]: true }));
-    try {
-      const encFile = await downloadEncryptedFile(
-        sessionRef.current.server,
-        sessionRef.current.roomId,
-        msg.fileId,
-        sessionRef.current.memberToken
-      );
-      const plainBytes = await decryptBytes(sessionRef.current.key, encFile.encryptedData, encFile.iv);
-      const metaJson = await decryptText(sessionRef.current.key, encFile.metaCiphertext, encFile.metaIv);
-      const meta = JSON.parse(metaJson) as { name?: string; mimeType?: string };
-      const mimeType = meta.mimeType || msg.fileMeta?.mimeType || 'application/octet-stream';
-      const blobUrl = URL.createObjectURL(new Blob([plainBytes], { type: mimeType }));
+    const inflight = pendingPreviewPromisesRef.current.get(msg.id);
+    if (inflight) return inflight;
 
-      setPreviewUrls((prev) => {
-        if (prev[msg.id]) {
-          URL.revokeObjectURL(blobUrl);
-          return prev;
-        }
-        return { ...prev, [msg.id]: blobUrl };
-      });
-      return blobUrl;
-    } catch {
-      return null;
-    } finally {
-      setLoadingPreviewIds((prev) => {
-        if (!prev[msg.id]) return prev;
-        const next = { ...prev };
-        delete next[msg.id];
-        return next;
-      });
-    }
+    const task = (async (): Promise<string | null> => {
+      setLoadingPreviewIds((prev) => (prev[msg.id] ? prev : { ...prev, [msg.id]: true }));
+      try {
+        const encFile = await downloadEncryptedFileBytes(
+          sessionRef.current.server,
+          sessionRef.current.roomId,
+          msg.fileId!,
+          sessionRef.current.memberToken
+        );
+        const plainBytes = await decryptBytesRaw(
+          sessionRef.current.key,
+          encFile.encryptedBytes,
+          encFile.iv
+        );
+        const metaJson = await decryptText(
+          sessionRef.current.key,
+          encFile.metaCiphertext,
+          encFile.metaIv
+        );
+        const meta = JSON.parse(metaJson) as { name?: string; mimeType?: string };
+        const resolvedName = sanitizeFileName(meta.name || msg.fileMeta?.name || msg.text || 'file');
+        const mimeType = resolveSafePreviewMimeType(
+          meta.mimeType || msg.fileMeta?.mimeType,
+          resolvedName
+        );
+        const blobUrl = URL.createObjectURL(new Blob([plainBytes], { type: mimeType }));
+
+        let finalUrl = blobUrl;
+        previewMetaRef.current.set(msg.id, { name: resolvedName, mimeType });
+        setPreviewUrls((prev) => {
+          if (prev[msg.id]) {
+            URL.revokeObjectURL(blobUrl);
+            finalUrl = prev[msg.id];
+            return prev;
+          }
+          return { ...prev, [msg.id]: blobUrl };
+        });
+        return finalUrl;
+      } catch {
+        return null;
+      } finally {
+        pendingPreviewPromisesRef.current.delete(msg.id);
+        setLoadingPreviewIds((prev) => {
+          if (!prev[msg.id]) return prev;
+          const next = { ...prev };
+          delete next[msg.id];
+          return next;
+        });
+      }
+    })();
+
+    pendingPreviewPromisesRef.current.set(msg.id, task);
+    return task;
   }, []);
 
   const handlePreviewMedia = useCallback(
@@ -2003,7 +2072,11 @@ export function ChatRoomView({
         showNotice('error', 'Failed to decrypt media preview.');
         return;
       }
-      const kind = getMediaKind(msg.fileMeta?.mimeType, msg.fileMeta?.name ?? msg.text);
+      const meta = previewMetaRef.current.get(msg.id);
+      const kind = getMediaKind(
+        meta?.mimeType ?? msg.fileMeta?.mimeType,
+        meta?.name ?? msg.fileMeta?.name ?? msg.text
+      );
       if (kind === 'image' || kind === 'pdf' || kind === 'video') {
         setViewerMsgId(msg.id);
       }
@@ -2018,52 +2091,84 @@ export function ChatRoomView({
   const handleDownloadFile = useCallback(
     async (msg: ChatMessageView) => {
       if (!msg.fileId) return;
-      const safeName = sanitizeFileName(msg.fileMeta?.name || 'file');
+      const cachedMeta = previewMetaRef.current.get(msg.id);
+      const fallbackName = sanitizeFileName(cachedMeta?.name || msg.fileMeta?.name || 'file');
+      const fallbackMime = resolveSafePreviewMimeType(
+        cachedMeta?.mimeType || msg.fileMeta?.mimeType,
+        fallbackName
+      );
       const existingUrl = previewUrlsRef.current[msg.id];
       if (existingUrl) {
-        const anchor = document.createElement('a');
-        anchor.href = existingUrl;
-        anchor.download = safeName;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
+        setDownloadingFileId(msg.id);
+        try {
+          const result = await saveBlobUrlToDevice(existingUrl, fallbackName, fallbackMime);
+          if (result.method === 'android-mediastore') {
+            showNotice('info', `Saved to Downloads: ${fallbackName}`);
+          }
+        } catch (err) {
+          showNotice('error', err instanceof Error ? err.message : 'Failed to save file.');
+        } finally {
+          setDownloadingFileId(null);
+        }
         return;
       }
 
       setDownloadingFileId(msg.id);
       try {
-        const encFile = await downloadEncryptedFile(
+        // Reuse in-flight preview decryption when available to avoid downloading twice
+        const inflight = pendingPreviewPromisesRef.current.get(msg.id);
+        if (inflight) {
+          const url = await inflight;
+          if (url) {
+            const meta = previewMetaRef.current.get(msg.id);
+            const resolvedName = sanitizeFileName(meta?.name || fallbackName);
+            const resolvedMime = resolveSafePreviewMimeType(meta?.mimeType || fallbackMime, resolvedName);
+            const result = await saveBlobUrlToDevice(url, resolvedName, resolvedMime);
+            if (result.method === 'android-mediastore') {
+              showNotice('info', `Saved to Downloads: ${resolvedName}`);
+            }
+            return;
+          }
+        }
+
+        const encFile = await downloadEncryptedFileBytes(
           sessionRef.current.server,
           sessionRef.current.roomId,
           msg.fileId,
           sessionRef.current.memberToken
         );
-        const plainBytes = await decryptBytes(sessionRef.current.key, encFile.encryptedData, encFile.iv);
-        const metaJson = await decryptText(sessionRef.current.key, encFile.metaCiphertext, encFile.metaIv);
-        const meta = JSON.parse(metaJson) as { name: string; mimeType: string };
+        const plainBytes = await decryptBytesRaw(
+          sessionRef.current.key,
+          encFile.encryptedBytes,
+          encFile.iv
+        );
+        const metaJson = await decryptText(
+          sessionRef.current.key,
+          encFile.metaCiphertext,
+          encFile.metaIv
+        );
+        const meta = JSON.parse(metaJson) as { name?: string; mimeType?: string };
         const resolvedName = sanitizeFileName(meta.name || msg.fileMeta?.name || 'file');
-        const mimeType = meta.mimeType || msg.fileMeta?.mimeType || 'application/octet-stream';
+        const mimeType = resolveSafePreviewMimeType(
+          meta.mimeType || msg.fileMeta?.mimeType,
+          resolvedName
+        );
         const kind = getMediaKind(mimeType, resolvedName);
-
-        const blobUrl = URL.createObjectURL(new Blob([plainBytes], { type: mimeType }));
+        const blob = new Blob([plainBytes], { type: mimeType });
 
         if (isViewableInModal(kind)) {
+          const blobUrl = URL.createObjectURL(blob);
           attemptedPreviewIdsRef.current.add(msg.id);
+          previewMetaRef.current.set(msg.id, { name: resolvedName, mimeType });
           setPreviewUrls((prev) => {
             if (prev[msg.id]) URL.revokeObjectURL(prev[msg.id]);
             return { ...prev, [msg.id]: blobUrl };
           });
         }
 
-        const anchor = document.createElement('a');
-        anchor.href = blobUrl;
-        anchor.download = resolvedName;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-
-        if (!isViewableInModal(kind)) {
-          setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+        const result = await saveBlobToDevice(blob, resolvedName, mimeType);
+        if (result.method === 'android-mediastore') {
+          showNotice('info', `Saved to Downloads: ${resolvedName}`);
         }
       } catch (err) {
         showNotice('error', err instanceof Error ? err.message : 'Failed to decrypt file.');
@@ -2331,6 +2436,7 @@ export function ChatRoomView({
       setHasMoreOlder(false);
       knownMessageIdsRef.current.clear();
       for (const url of Object.values(previewUrlsRef.current)) URL.revokeObjectURL(url);
+      previewMetaRef.current.clear();
       attemptedPreviewIdsRef.current.clear();
       setPreviewUrls({});
       setViewerMsgId(null);
@@ -2355,6 +2461,7 @@ export function ChatRoomView({
     setHasMoreOlder(false);
     knownMessageIdsRef.current.clear();
     for (const url of Object.values(previewUrlsRef.current)) URL.revokeObjectURL(url);
+    previewMetaRef.current.clear();
     attemptedPreviewIdsRef.current.clear();
     setPreviewUrls({});
     setViewerMsgId(null);
@@ -2432,15 +2539,20 @@ export function ChatRoomView({
       if (msg.messageType !== 'file' || !msg.fileId) continue;
       const url = previewUrls[msg.id];
       if (!url) continue;
-      const name = msg.fileMeta?.name ?? msg.text;
-      const kind = getMediaKind(msg.fileMeta?.mimeType, name);
+      const cachedMeta = previewMetaRef.current.get(msg.id);
+      const name = cachedMeta?.name ?? msg.fileMeta?.name ?? msg.text;
+      const mimeType = resolveSafePreviewMimeType(
+        cachedMeta?.mimeType ?? msg.fileMeta?.mimeType,
+        name
+      );
+      const kind = getMediaKind(mimeType, name);
       if (!isViewableInModal(kind)) continue;
       items.push({
         id: msg.id,
         url,
         name,
         kind,
-        mimeType: msg.fileMeta?.mimeType,
+        mimeType,
         size: msg.fileMeta?.size,
         senderNick: msg.senderNick,
         timeLabel: formatClockTime(msg.createdAt),
@@ -2455,6 +2567,24 @@ export function ChatRoomView({
       if (target) void handleDownloadFile(target);
     },
     [handleDownloadFile, visibleMessages]
+  );
+
+  const handleOpenViewerItem = useCallback(
+    async (id: string) => {
+      const item = mediaViewerItems.find((m) => m.id === id);
+      if (!item) return;
+      try {
+        const result = await openOrShareBlobUrl(item.url, item.name, item.mimeType);
+        if (result === 'saved') {
+          showNotice('info', `Saved to Downloads: ${item.name}`);
+        } else if (result === 'unsupported') {
+          showNotice('info', 'Download the file to open it in an external app.');
+        }
+      } catch (err) {
+        showNotice('error', err instanceof Error ? err.message : 'Failed to open file.');
+      }
+    },
+    [mediaViewerItems, showNotice]
   );
 
   const reactionsByTarget = useMemo(() => {
@@ -3108,7 +3238,8 @@ export function ChatRoomView({
                 ref={fileInputRef}
                 type="file"
                 onChange={handleFileChange}
-                className="hidden"
+                className="sr-only"
+                tabIndex={-1}
                 aria-label="Choose encrypted file"
               />
               <button
@@ -3206,6 +3337,7 @@ export function ChatRoomView({
         activeId={viewerMsgId}
         onSelect={setViewerMsgId}
         onDownload={handleDownloadViewerItem}
+        onOpenExternal={(id) => void handleOpenViewerItem(id)}
         onClose={() => setViewerMsgId(null)}
       />
     </div>

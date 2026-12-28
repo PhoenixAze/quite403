@@ -160,10 +160,10 @@ export async function decryptText(
   return decoder.decode(decrypted);
 }
 
-export async function encryptBytes(
+export async function encryptBytesRaw(
   key: CryptoKey,
   plainBytes: ArrayBuffer
-): Promise<{ encryptedBase64: string; iv: string }> {
+): Promise<{ encryptedBytes: Uint8Array<ArrayBuffer>; iv: string }> {
   const iv = new Uint8Array(new ArrayBuffer(12));
   globalThis.crypto.getRandomValues(iv);
   const encrypted = await globalThis.crypto.subtle.encrypt(
@@ -172,8 +172,28 @@ export async function encryptBytes(
     plainBytes
   );
   return {
-    encryptedBase64: bytesToBase64(new Uint8Array(encrypted)),
+    encryptedBytes: new Uint8Array(encrypted),
     iv: bytesToBase64(iv),
+  };
+}
+
+export async function decryptBytesRaw(
+  key: CryptoKey,
+  encryptedBytes: ArrayBuffer | Uint8Array<ArrayBuffer>,
+  ivBase64: string
+): Promise<ArrayBuffer> {
+  const iv = base64ToBytes(ivBase64);
+  return globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, encryptedBytes);
+}
+
+export async function encryptBytes(
+  key: CryptoKey,
+  plainBytes: ArrayBuffer
+): Promise<{ encryptedBase64: string; iv: string }> {
+  const { encryptedBytes, iv } = await encryptBytesRaw(key, plainBytes);
+  return {
+    encryptedBase64: bytesToBase64(encryptedBytes),
+    iv,
   };
 }
 
@@ -182,9 +202,8 @@ export async function decryptBytes(
   encryptedBase64: string,
   ivBase64: string
 ): Promise<ArrayBuffer> {
-  const iv = base64ToBytes(ivBase64);
   const data = base64ToBytes(encryptedBase64);
-  return globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+  return decryptBytesRaw(key, data, ivBase64);
 }
 
 export interface PublicJoinKeyEnvelope {

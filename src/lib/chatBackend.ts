@@ -9,7 +9,7 @@ import {
   type RoomSettings,
   type ServerConfig,
 } from '../types';
-import { randomToken, sha256Hex } from './crypto';
+import { base64ToBytes, bytesToBase64, randomToken, sha256Hex } from './crypto';
 
 export interface RoomEventHandlers {
   onMessageCreated?: (msg: EncryptedMessageRecord) => void;
@@ -1110,12 +1110,12 @@ export async function deleteEncryptedMessage(
   if (error) throw new Error(error.message);
 }
 
-export async function uploadEncryptedFile(
+export async function uploadEncryptedFileBytes(
   config: ServerConfig,
   roomId: string,
   memberToken: string,
   params: {
-    encryptedBase64: string;
+    encryptedBytes: Uint8Array<ArrayBuffer>;
     iv: string;
     metaCiphertext: string;
     metaIv: string;
@@ -1129,7 +1129,7 @@ export async function uploadEncryptedFile(
       {
         method: 'POST',
         body: JSON.stringify({
-          encryptedData: params.encryptedBase64,
+          encryptedData: bytesToBase64(params.encryptedBytes),
           iv: params.iv,
           metaCiphertext: params.metaCiphertext,
           metaIv: params.metaIv,
@@ -1143,13 +1143,13 @@ export async function uploadEncryptedFile(
 
   const supabase = getSupabase(config);
   const storagePath = `${roomId}/${randomToken(32)}.bin`;
-  const binary = atob(params.encryptedBase64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
 
   const { error: uploadErr } = await supabase.storage
     .from('sessiz-files')
-    .upload(storagePath, bytes, { contentType: 'application/octet-stream', upsert: false });
+    .upload(storagePath, params.encryptedBytes, {
+      contentType: 'application/octet-stream',
+      upsert: false,
+    });
   if (uploadErr) throw new Error(`Failed to upload file: ${uploadErr.message}`);
 
   const { data, error } = await supabase.rpc('sessiz_register_file', {
@@ -1168,17 +1168,44 @@ export async function uploadEncryptedFile(
   return { fileId: String(row.id), expiresAt: String(row.expires_at) };
 }
 
-export async function downloadEncryptedFile(
+export async function uploadEncryptedFile(
+  config: ServerConfig,
+  roomId: string,
+  memberToken: string,
+  params: {
+    encryptedBase64: string;
+    iv: string;
+    metaCiphertext: string;
+    metaIv: string;
+    sizeBytes: number;
+  }
+): Promise<{ fileId: string; expiresAt: string }> {
+  return uploadEncryptedFileBytes(config, roomId, memberToken, {
+    encryptedBytes: base64ToBytes(params.encryptedBase64),
+    iv: params.iv,
+    metaCiphertext: params.metaCiphertext,
+    metaIv: params.metaIv,
+    sizeBytes: params.sizeBytes,
+  });
+}
+
+export async function downloadEncryptedFileBytes(
   config: ServerConfig,
   roomId: string,
   fileId: string,
   token: string
-): Promise<{ encryptedData: string; iv: string; metaCiphertext: string; metaIv: string }> {
+): Promise<{ encryptedBytes: ArrayBuffer; iv: string; metaCiphertext: string; metaIv: string }> {
   if (config.mode === 'relay') {
     const res = await relayFetch<{
       file: { encryptedData: string; iv: string; metaCiphertext: string; metaIv: string };
     }>(config.url, `/api/relay/rooms/${encodeURIComponent(roomId)}/files/${encodeURIComponent(fileId)}`, {}, token, 120_000);
-    return res.file;
+    const decoded = base64ToBytes(res.file.encryptedData);
+    return {
+      encryptedBytes: decoded.buffer,
+      iv: res.file.iv,
+      metaCiphertext: res.file.metaCiphertext,
+      metaIv: res.file.metaIv,
+    };
   }
 
   const supabase = getSupabase(config);
@@ -1198,18 +1225,27 @@ export async function downloadEncryptedFile(
     .download(String(m.storage_path));
   if (dlErr || !blob) throw new Error('Failed to download encrypted file.');
 
-  const arrayBuffer = await blob.arrayBuffer();
-  const bytes = new Uint8Array(arrayBuffer);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
+  const encryptedBytes = await blob.arrayBuffer();
   return {
-    encryptedData: btoa(binary),
+    encryptedBytes,
     iv: String(m.iv),
     metaCiphertext: String(m.meta_ciphertext),
     metaIv: String(m.meta_iv),
+  };
+}
+
+export async function downloadEncryptedFile(
+  config: ServerConfig,
+  roomId: string,
+  fileId: string,
+  token: string
+): Promise<{ encryptedData: string; iv: string; metaCiphertext: string; metaIv: string }> {
+  const res = await downloadEncryptedFileBytes(config, roomId, fileId, token);
+  return {
+    encryptedData: bytesToBase64(new Uint8Array(res.encryptedBytes)),
+    iv: res.iv,
+    metaCiphertext: res.metaCiphertext,
+    metaIv: res.metaIv,
   };
 }
 

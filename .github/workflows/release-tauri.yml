@@ -275,6 +275,48 @@ jobs:
 
           npx --yes @tauri-apps/cli@^2 icon src-tauri/icons/icon.png
 
+          MAIN_ACTIVITY=$(find src-tauri/gen/android/app/src/main/java -name "MainActivity.kt" | head -n 1 || true)
+          if [ -n "$MAIN_ACTIVITY" ] && [ -f "src-tauri/android/QuiteAndroidBridge.kt" ]; then
+            MAIN_DIR="$(dirname "$MAIN_ACTIVITY")"
+            PKG_NAME=$(grep -m1 '^package ' "$MAIN_ACTIVITY" | awk '{print $2}' | tr -d '\r')
+            echo "Wiring QuiteAndroidBridge into ${MAIN_ACTIVITY} (package=${PKG_NAME})"
+            node - "$PKG_NAME" "${MAIN_DIR}/QuiteAndroidBridge.kt" <<'EOF'
+              const fs = require('fs');
+              const src = fs.readFileSync('src-tauri/android/QuiteAndroidBridge.kt', 'utf8');
+              const out = src.replace('__PACKAGE_NAME__', process.argv[2]);
+              fs.writeFileSync(process.argv[3], out);
+EOF
+
+            node - "$MAIN_ACTIVITY" <<'EOF'
+              const fs = require('fs');
+              const p = process.argv[2];
+              let s = fs.readFileSync(p, 'utf8');
+              if (!s.includes('QuiteAndroidBridge')) {
+                if (!s.includes('import android.webkit.WebView')) {
+                  s = s.replace(/(package\s+[^\n]+\n)/, '$1\nimport android.webkit.WebView\n');
+                }
+                const hook = [
+                  '',
+                  '  override fun onWebViewCreate(webView: WebView) {',
+                  '    super.onWebViewCreate(webView)',
+                  '    webView.settings.mediaPlaybackRequiresUserGesture = false',
+                  '    webView.addJavascriptInterface(QuiteAndroidBridge(this), "QuiteAndroidBridge")',
+                  '  }',
+                  '',
+                ].join('\n');
+                if (/class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{[\s\S]*\}/.test(s)) {
+                  s = s.replace(/\}\s*$/, hook + '}\n');
+                } else {
+                  s = s.replace(/class\s+MainActivity\s*:\s*TauriActivity\(\)/, 'class MainActivity : TauriActivity() {' + hook + '}');
+                }
+                fs.writeFileSync(p, s);
+              }
+EOF
+            cat "$MAIN_ACTIVITY"
+          else
+            echo "WARNING: MainActivity.kt or QuiteAndroidBridge.kt not found; skipping native download bridge injection."
+          fi
+
       - name: Build, align, sign, and verify Android APK
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
