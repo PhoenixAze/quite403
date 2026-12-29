@@ -346,9 +346,21 @@ jobs:
             fi
           }
 
+          run_android_build() {
+            set +e
+            npx --yes @tauri-apps/cli@^2 android build --apk --target aarch64 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+            local rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              echo "=== Exact Kotlin / Gradle error lines ==="
+              grep -nE "^e: |Unresolved|overrides nothing|Type mismatch|Syntax error|Compilation error|Cannot access|Expecting" "$RUNNER_TEMP/android-build.log" || tail -n 80 "$RUNNER_TEMP/android-build.log"
+              exit "$rc"
+            fi
+          }
+
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
             echo "Building release APK (custom keystore signing)..."
-            npx --yes @tauri-apps/cli@^2 android build --apk --target aarch64
+            run_android_build
             UNSIGNED_APK=$(pick_apk "src-tauri/gen/android/app/build/outputs/apk" "release")
             if [ -z "$UNSIGNED_APK" ] || [ ! -s "$UNSIGNED_APK" ]; then
               echo "ERROR: Built release APK file not found."
@@ -369,7 +381,7 @@ jobs:
               "$RUNNER_TEMP/aligned.apk"
           else
             echo "No keystore secrets configured; building compact release APK (debug-keystore signed)..."
-            npx --yes @tauri-apps/cli@^2 android build --apk --target aarch64
+            run_android_build
             UNSIGNED_APK=$(pick_apk "src-tauri/gen/android/app/build/outputs/apk" "release")
             if [ -z "$UNSIGNED_APK" ] || [ ! -s "$UNSIGNED_APK" ]; then
               echo "ERROR: Built release APK file not found."
