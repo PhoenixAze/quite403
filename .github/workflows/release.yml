@@ -1,4 +1,4 @@
-name: Build Quite Linux Packages (.deb & .rpm)
+name: Build Quite Linux Packages (.deb, .rpm & .pkg.tar.zst)
 
 on:
   push:
@@ -33,10 +33,10 @@ jobs:
           npm install --no-audit --no-fund
           npm run build
 
-      - name: Build .deb and .rpm packages
+      - name: Build .deb, .rpm, and .pkg.tar.zst packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq rpm
+          sudo apt-get install -y -qq rpm libarchive-tools zstd
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
@@ -44,10 +44,17 @@ jobs:
           fi
           bash linux/build-packages.sh "$VERSION"
 
+      - name: Verify Arch/CachyOS package layout
+        run: |
+          FIRST_ENTRY="$(zstd -dc release-out/*.pkg.tar.zst | bsdtar -tf - | sed -n '1p')"
+          echo "First entry in .pkg.tar.zst: ${FIRST_ENTRY}"
+          test "$FIRST_ENTRY" = ".PKGINFO"
+          zstd -dc release-out/*.pkg.tar.zst | bsdtar -xOf - .PKGINFO
+
       - name: Generate SHA-256 checksums
         run: |
           cd release-out
-          sha256sum *.deb *.rpm > SHA256SUMS.txt
+          sha256sum *.deb *.rpm *.pkg.tar.zst > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload packages artifact
@@ -57,6 +64,7 @@ jobs:
           path: |
             release-out/*.deb
             release-out/*.rpm
+            release-out/*.pkg.tar.zst
             release-out/SHA256SUMS.txt
 
       - name: Publish GitHub Release (on tag push)
@@ -66,4 +74,5 @@ jobs:
           files: |
             release-out/*.deb
             release-out/*.rpm
+            release-out/*.pkg.tar.zst
             release-out/SHA256SUMS.txt

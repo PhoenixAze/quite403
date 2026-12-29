@@ -16,7 +16,7 @@ Anonymous, end-to-end encrypted (**E2E AES-256-GCM**) group messaging app for Li
 - **Optional session persistence:** When **Remember session on this device** is enabled, your chat session is restored after restarting the app. When disabled, the key stays in RAM only and clears when closed. Clicking **Leave this group** removes you from the server member list, frees your nickname, and wipes the local key immediately.
 - **Encrypted file sharing (1–100 MB):** Files are encrypted on your device before upload and decrypted locally when downloaded (`~/Downloads`). Admins can adjust the per-group upload limit between **1 MB and 100 MB** or disable uploads (note: Supabase Free tier caps single Storage objects at 50 MB; Pro+ supports 100 MB+).
 - **24-hour auto-deletion:** Expired messages, files, and join requests are hidden on the client and purged from the server automatically.
-- **Native Linux window:** The `.deb` / `.rpm` packages do not start a local server — the app runs directly inside a native GTK3 / WebKit2 window (`quite://app/`).
+- **Native Linux window:** The `.deb` / `.rpm` / `.pkg.tar.zst` packages do not start a local server — the app runs directly inside a native GTK3 / WebKit2 window (`quite://app/`).
 
 ---
 
@@ -35,6 +35,14 @@ sudo apt install ~/Downloads/quite_*.deb
 ```bash
 sudo dnf install ~/Downloads/quite-*.rpm
 ```
+
+### CachyOS / Arch Linux (`.pkg.tar.zst`)
+
+```bash
+sudo pacman -U ~/Downloads/quite-*.pkg.tar.zst
+```
+
+*(Optional for inline MP4/MKV video previews: `sudo pacman -S --needed gst-plugins-good gst-plugins-bad gst-libav`.)*
 
 ### Windows
 
@@ -57,6 +65,9 @@ sudo apt remove quite
 
 # Fedora / RHEL
 sudo dnf remove quite
+
+# CachyOS / Arch Linux
+sudo pacman -R quite
 ```
 
 ---
@@ -77,6 +88,12 @@ sudo apt install ~/Downloads/quite_*.deb
 sudo dnf upgrade ~/Downloads/quite-*.rpm
 ```
 
+### CachyOS / Arch Linux (`.pkg.tar.zst`)
+
+```bash
+sudo pacman -U ~/Downloads/quite-*.pkg.tar.zst
+```
+
 ### Windows
 
 Download and run the latest `quite-*.exe` or `quite-*.msi` installer. It replaces the previous version automatically.
@@ -92,6 +109,13 @@ git pull
 npm install --legacy-peer-deps
 npm run build
 bash linux/install-desktop.sh
+```
+
+Or on CachyOS / Arch Linux using `PKGBUILD`:
+
+```bash
+npm run build
+cd linux && makepkg -si
 ```
 
 

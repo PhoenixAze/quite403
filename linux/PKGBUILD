@@ -1,0 +1,63 @@
+# Maintainer: Quite <noreply@github.com>
+# Build locally from the repo root after running `npm run build`:
+#   cd linux && makepkg -si
+pkgname=quite
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Anonymous, end-to-end encrypted (E2E) group messaging'
+arch=('any')
+url='https://github.com/PhoenixAze/quite403'
+license=('custom:Proprietary')
+depends=('python' 'python-gobject' 'gtk3' 'webkit2gtk-4.1' 'ca-certificates')
+optdepends=(
+  'xdg-utils: open external links in default browser'
+  'gst-plugins-good: inline audio and video playback codecs'
+  'gst-plugins-bad: additional media playback codecs'
+  'gst-libav: MP4/H.264/AAC/MKV video preview codecs'
+)
+options=('!strip' '!debug')
+install=quite.install
+
+package() {
+  local root_dir="${QUITE_ROOT:-$startdir/..}"
+  local dist_dir="$root_dir/dist"
+
+  if [[ ! -f "$dist_dir/index.html" ]]; then
+    error "dist/index.html not found in '$dist_dir'. Run 'npm run build' in the repo root first."
+    return 1
+  fi
+
+  install -d \
+    "$pkgdir/opt/quite/linux" \
+    "$pkgdir/opt/quite/dist" \
+    "$pkgdir/usr/bin" \
+    "$pkgdir/usr/share/applications" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+
+  cp -a "$dist_dir/." "$pkgdir/opt/quite/dist/"
+  install -m755 "$root_dir/linux/quite_app.py" "$pkgdir/opt/quite/linux/quite_app.py"
+  install -m644 "$root_dir/linux/quite.svg" "$pkgdir/opt/quite/linux/quite.svg"
+  install -m644 "$root_dir/linux/quite.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/quite.svg"
+
+  cat > "$pkgdir/usr/bin/quite" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /opt/quite/linux/quite_app.py "$@"
+EOF
+  chmod 755 "$pkgdir/usr/bin/quite"
+
+  cat > "$pkgdir/usr/share/applications/quite.desktop" <<'EOF'
+[Desktop Entry]
+Name=Quite
+GenericName=Encrypted Group Messenger
+Comment=Anonymous, end-to-end encrypted (E2E) group messaging
+Exec=/usr/bin/quite
+Icon=quite
+Terminal=false
+Type=Application
+Categories=Network;InstantMessaging;Chat;
+Keywords=quite;encrypted;chat;privacy;e2e;
+StartupWMClass=quite
+StartupNotify=true
+EOF
+  chmod 644 "$pkgdir/usr/share/applications/quite.desktop"
+}

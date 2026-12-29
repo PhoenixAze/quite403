@@ -44,6 +44,7 @@ except (ImportError, ValueError) as exc:
     sys.stderr.write(f"ERROR: GTK3 / WebKit2 Python packages not found ({exc}).\n")
     sys.stderr.write("Kali / Debian / Ubuntu: sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1\n")
     sys.stderr.write("Fedora:                 sudo dnf install python3-gobject gtk3 webkit2gtk4.1\n")
+    sys.stderr.write("CachyOS / Arch Linux:   sudo pacman -S python python-gobject gtk3 webkit2gtk-4.1\n")
     sys.exit(1)
 
 EXACT_MIME_TYPES = {
@@ -220,7 +221,7 @@ def main() -> None:
     if not (DIST_DIR / "index.html").is_file():
         msg = (
             f"index.html was not found in '{DIST_DIR}'.\n"
-            "Please reinstall the Quite package (.deb or .rpm)."
+            "Please reinstall the Quite package (.deb, .rpm, or .pkg.tar.zst)."
         )
         sys.stderr.write(f"ERROR: {msg}\n")
         _show_error_dialog(msg)
